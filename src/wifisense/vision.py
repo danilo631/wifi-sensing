@@ -2,6 +2,7 @@ import hashlib
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -95,6 +96,10 @@ class SceneAnalysis:
     wall_fraction: float
     points: list[ObjectPoint]
     skeletons: tuple[PoseSkeleton, ...] = field(default_factory=tuple)
+    # Age of the *displayed* semantics, independent of the current pose.
+    segmentation_age_ms: int | None = 0
+    # Only the recorder can wait for this frame's labels in fast mode.
+    segmentation_job: Future | None = field(default=None, repr=False, compare=False)
 
 
 def _pose_model_path() -> Path:
@@ -188,17 +193,23 @@ class SceneSegmenter:
         self,
         model_id: str = MODEL_ID,
         pose_model_path: str | Path | None = None,
+        *,
+        low_latency: bool = False,
     ) -> None:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.processor = AutoImageProcessor.from_pretrained(model_id)
         if self.device.type == "cpu":
             torch.set_num_threads(min(2, torch.get_num_threads()))
             self.processor.size = {"height": 320, "width": 320}
+        if low_latency:
+            self.processor.size = {"height": 224, "width": 224}
         self.model = SegformerForSemanticSegmentation.from_pretrained(
             model_id,
             use_safetensors=True,
         ).to(self.device)
         self.model.eval()
+        if self.device.type == "cpu":
+            self.model.to(memory_format=torch.channels_last)
 
         self.labels = {
             int(class_id): str(label).strip().lower()
@@ -211,6 +222,11 @@ class SceneSegmenter:
             raise ValueError(f"O modelo {model_id!r} não contém a classe 'wall'.")
         self.wall_id = wall_ids[0]
         self.pose = PoseCamera(pose_model_path)
+        self.low_latency = low_latency
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vision")
+        self._pending = None
+        self._latest = None
+        self._submitted_ms = None
 
     def analyze(
         self,
@@ -221,6 +237,38 @@ class SceneSegmenter:
             raise ValueError("O quadro recebido está vazio.")
 
         frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        if timestamp_ms is None:
+            timestamp_ms = time.monotonic_ns() // 1_000_000
+        if self.low_latency:
+            return self._fast_analysis(frame_rgb, timestamp_ms)
+        pose_result = self.worker.submit(self.pose.detect, frame_rgb, timestamp_ms)
+        mask, fraction, points = self._segment(frame_rgb)
+        return SceneAnalysis(mask, fraction, points, pose_result.result())
+
+    def _fast_analysis(self, rgb, timestamp_ms):
+        # At most one segmentation runs. Never queue video behind a slow model.
+        if self._pending is not None and self._pending.done():
+            self._latest = self._submitted_ms, self._pending.result()
+            self._pending = None
+        job = None
+        if self._pending is None and (
+            self._submitted_ms is None or timestamp_ms - self._submitted_ms >= 200
+        ):
+            self._submitted_ms = timestamp_ms
+            job = self._pending = self.worker.submit(self._segment, rgb)
+        poses = self.pose.detect(rgb, timestamp_ms)
+        if self._latest is not None:
+            last_ms, (mask, fraction, points) = self._latest
+            age = timestamp_ms - last_ms
+            if 0 < age <= 350 and mask.shape == rgb.shape[:2]:
+                # Current pose is authoritative for people, even on a cached background.
+                objects = [p for p in points if p.label != "person"]
+                return SceneAnalysis(mask, fraction, objects, poses, age, job)
+        return SceneAnalysis(
+            np.zeros(rgb.shape[:2], np.uint8), 0.0, [], poses, None, job
+        )
+
+    def _segment(self, frame_rgb):
         inputs = self.processor(images=frame_rgb, return_tensors="pt")
         inputs = {name: tensor.to(self.device) for name, tensor in inputs.items()}
 
@@ -228,7 +276,7 @@ class SceneSegmenter:
             logits = self.model(**inputs).logits
             labels = logits.argmax(dim=1)[0].cpu().numpy().astype(np.uint8)
 
-        frame_height, frame_width = frame_bgr.shape[:2]
+        frame_height, frame_width = frame_rgb.shape[:2]
         small_height, small_width = labels.shape
         wall_small = (labels == self.wall_id).astype(np.uint8)
         wall_mask = cv2.resize(
@@ -273,17 +321,13 @@ class SceneSegmenter:
                     )
                 )
 
-        skeletons = self.pose.detect(frame_rgb, timestamp_ms)
-
-        return SceneAnalysis(
-            wall_mask=wall_mask,
-            wall_fraction=wall_fraction,
-            points=points,
-            skeletons=tuple(skeletons),
-        )
+        return wall_mask, wall_fraction, points
 
     def close(self) -> None:
+        self.worker.shutdown()
         self.pose.close()
+        if self._pending is not None:
+            self._pending.result()
 
 
 def draw_skeletons(annotated, skeletons, color):
@@ -339,10 +383,16 @@ def draw_analysis(frame_bgr: np.ndarray, analysis: SceneAnalysis) -> np.ndarray:
             cv2.LINE_AA,
         )
 
+    scene_text = (
+        f"Parede: {analysis.wall_fraction:.0%} | pontos: {len(analysis.points)}"
+    )
+    if analysis.segmentation_age_ms is None:
+        scene_text = "Cena pendente"
+    elif analysis.segmentation_age_ms:
+        scene_text += f" | cena {analysis.segmentation_age_ms} ms"
     cv2.putText(
         annotated,
-        f"Pessoas: {len(analysis.skeletons)} | "
-        f"Parede: {analysis.wall_fraction:.0%} | pontos: {len(analysis.points)}",
+        f"Pessoas: {len(analysis.skeletons)} | {scene_text}",
         (12, 28),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.65,

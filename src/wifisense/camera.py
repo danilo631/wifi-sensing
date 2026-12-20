@@ -42,6 +42,7 @@ class _LatestFrameReader:
         self.capture = capture
         self.frames: queue.Queue[tuple[int, np.ndarray]] = queue.Queue(maxsize=1)
         self.error: Exception | None = None
+        self.skipped_frames = 0
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._read_loop,
@@ -86,6 +87,7 @@ class _LatestFrameReader:
                 except queue.Full:
                     try:
                         self.frames.get_nowait()
+                        self.skipped_frames += 1
                     except queue.Empty:
                         pass
                     self.frames.put_nowait((timestamp_ns, frame))
@@ -152,7 +154,7 @@ class ReferenceFrames:
                     return candidate
                 candidate = following
         else:
-            candidate = self.pending or self.reader.next_frame(timeout=0.02)
+            candidate = self.pending or self.reader.next_frame(timeout=0)
             if candidate is None:
                 return None
         self.pending = None

@@ -1,9 +1,11 @@
-import csv
-import json
+import asyncio
 import math
 import threading
+import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -21,9 +23,17 @@ from wifisense.camera import (
 from wifisense.csi import synchronize_observations
 from wifisense.fusion import Fusion, wall_box
 from wifisense.pose import ROLES, PosePredictor
+from wifisense.recording import Recorder
 from wifisense.serial_csi import SerialCsiLogger
 from wifisense.train import CsiModelPredictor, CsiPrediction
 from wifisense.vision import PoseCamera, SceneSegmenter, draw_analysis, draw_status
+
+
+@dataclass(frozen=True)
+class FrameTiming:
+    processing_ms: float
+    latency_ms: float | None
+    skipped_frames: int
 
 
 def run_camera(
@@ -47,6 +57,8 @@ def run_camera(
     mirror: bool = False,
     pose_session: str = "",
     pose_model: str | Path | None = None,
+    low_latency: bool = False,
+    on_timing: Callable[[FrameTiming], None] | None = None,
 ) -> Path:
     source = camera_source(camera_url)
     secondary = (
@@ -86,23 +98,26 @@ def run_camera(
             "Escolha uma nova pasta de saída para não sobrescrever a captura."
         )
     pose_predictor = PosePredictor(pose_model) if pose_model else None
-    writer = None
     csi_logger = None
     csi_predictor = None
     frame_count = 0
-    recorded_frame_index = -1
-    recording_start_ns: int | None = None
-    previous_annotated: np.ndarray | None = None
     observations_path = output_dir / "observations.csv"
 
     with ExitStack() as stack:
-        segmenter = SceneSegmenter(model_id) if model_id else SceneSegmenter()
+        model_args = {"model_id": model_id} if model_id else {}
+        if low_latency and not is_file(source):
+            model_args["low_latency"] = True
+        segmenter = SceneSegmenter(**model_args)
         stack.callback(segmenter.close)
         ref_pose = None
         reference = None
+        ref_worker = None
         if secondary is not None:
             ref_pose = PoseCamera()
             stack.callback(ref_pose.close)
+            ref_worker = stack.enter_context(
+                ThreadPoolExecutor(max_workers=1, thread_name_prefix="reference-pose")
+            )
             reference = ReferenceFrames(open_reader(stack, secondary))
         frame_reader = open_reader(stack, source, _LatestFrameReader)
         if show_window:
@@ -122,28 +137,7 @@ def run_camera(
         fusion = Fusion(
             csi_logger, ref_pose, pose_predictor, box, mirror, pose_session, tolerance
         )
-        with observations_path.open("w", newline="", encoding="utf-8") as file:
-            fields = [
-                "frame_index",
-                "timestamp_ns",
-                "session_label",
-                "wall_fraction",
-                "points_json",
-                "skeletons_json",
-                "motion",
-                "reference_timestamp_ns",
-                "reference_skeletons_json",
-                "projection_source",
-                "projected_skeletons_json",
-                "wifi_presence_score",
-                "pose_session",
-                "pose_csi_ns",
-                "pose_input_json",
-                "pose_target_json",
-            ]
-            observations = csv.DictWriter(file, fieldnames=fields)
-            observations.writeheader()
-
+        with Recorder(output_dir, output_fps, session_label) as recorder:
             while True:
                 if stop_event is not None and stop_event.is_set():
                     break
@@ -151,6 +145,8 @@ def run_camera(
                     raise RuntimeError(
                         f"Falha ao ler CSI da porta {serial_port}."
                     ) from csi_logger.error
+                # If storage is slow, wait before selecting the newest live frame.
+                recorder.wait_for_capacity()
                 frame_item = frame_reader.next_frame()
                 if frame_item is None:
                     if isinstance(frame_reader, VideoReader):
@@ -158,7 +154,9 @@ def run_camera(
                     if stop_event is not None and stop_event.is_set():
                         break
                     continue
+                started = time.monotonic_ns()
                 timestamp_ns, frame = frame_item
+                skipped = getattr(frame_reader, "skipped_frames", 0)
                 matched_sample = (
                     csi_logger.nearest_sample(
                         timestamp_ns,
@@ -168,6 +166,11 @@ def run_camera(
                     else None
                 )
                 paired = reference.match(timestamp_ns, tolerance) if reference else None
+                ref_job = (
+                    ref_worker.submit(fusion.detect_reference, paired)
+                    if ref_worker is not None and paired is not None
+                    else None
+                )
                 snapshot = fusion.snapshot(timestamp_ns, paired)
                 analysis = segmenter.analyze(
                     frame,
@@ -175,7 +178,12 @@ def run_camera(
                 )
                 annotated = draw_analysis(frame, analysis)
                 details = fusion.apply(
-                    annotated, timestamp_ns, analysis, paired, snapshot
+                    annotated,
+                    timestamp_ns,
+                    analysis,
+                    paired,
+                    snapshot,
+                    reference_poses=ref_job.result() if ref_job is not None else (),
                 )
                 prediction = None
                 csi_delta_ms = None
@@ -201,77 +209,25 @@ def run_camera(
                         csi_status += " | " + details["motion"]
                     annotated = draw_status(annotated, csi_status)
 
-                if writer is None:
-                    height, width = annotated.shape[:2]
-                    writer = cv2.VideoWriter(
-                        str(output_dir / "annotated.mp4"),
-                        cv2.VideoWriter_fourcc(*"mp4v"),
-                        output_fps,
-                        (width, height),
-                    )
-                    stack.callback(writer.release)
-                    if not writer.isOpened():
-                        raise RuntimeError(
-                            "Não foi possível criar annotated.mp4 com o codec mp4v."
-                        )
-                    recording_start_ns = timestamp_ns
-
-                if recording_start_ns is None:
-                    raise RuntimeError(
-                        "Não foi possível inicializar o relógio do vídeo."
-                    )
-                target_frame_index = round(
-                    (timestamp_ns - recording_start_ns) * output_fps / 1_000_000_000
+                ready = time.monotonic_ns()
+                timing = FrameTiming(
+                    round((ready - started) / 1e6, 3),
+                    None
+                    if isinstance(frame_reader, VideoReader)
+                    else round((ready - timestamp_ns) / 1e6, 3),
+                    skipped,
                 )
-                if previous_annotated is not None:
-                    while recorded_frame_index < target_frame_index - 1:
-                        writer.write(previous_annotated)
-                        recorded_frame_index += 1
-                if target_frame_index > recorded_frame_index:
-                    writer.write(annotated)
-                    recorded_frame_index = target_frame_index
-                previous_annotated = annotated
-                observations.writerow(
-                    {
-                        **details,
-                        "frame_index": frame_count,
-                        "timestamp_ns": timestamp_ns,
-                        "session_label": session_label,
-                        "wall_fraction": f"{analysis.wall_fraction:.6f}",
-                        "points_json": json.dumps(
-                            [
-                                {
-                                    "label": point.label,
-                                    "x": point.x,
-                                    "y": point.y,
-                                    "area_pixels": point.area_pixels,
-                                }
-                                for point in analysis.points
-                            ],
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                        ),
-                        "skeletons_json": json.dumps(
-                            [
-                                [
-                                    {
-                                        "index": keypoint.index,
-                                        "x": round(keypoint.x, 6),
-                                        "y": round(keypoint.y, 6),
-                                        "visibility": round(keypoint.visibility, 4),
-                                    }
-                                    for keypoint in skeleton.keypoints
-                                ]
-                                for skeleton in analysis.skeletons
-                            ],
-                            separators=(",", ":"),
-                        ),
-                    }
+                details.update(
+                    processing_ms=timing.processing_ms,
+                    latency_ms=timing.latency_ms,
+                    skipped_frames=timing.skipped_frames,
                 )
-                file.flush()
+                recorder.submit(annotated, timestamp_ns, frame_count, analysis, details)
+                if on_timing is not None:
+                    on_timing(timing)
                 if on_frame is not None:
                     on_frame(
-                        annotated,
+                        annotated.copy(),
                         frame_count,
                         csi_logger.sample_count if csi_logger is not None else 0,
                         csi_delta_ms,
@@ -316,3 +272,20 @@ def run_camera(
             )
 
     return output_dir
+
+
+async def run_camera_async(
+    camera_url: str | int, *, stop_event=None, **options
+) -> Path:
+    """Run capture without blocking the event loop. Callbacks run in the capture thread."""
+    stop = stop_event if stop_event is not None else threading.Event()
+    options.setdefault("show_window", False)
+    task = asyncio.create_task(
+        asyncio.to_thread(run_camera, camera_url, stop_event=stop, **options)
+    )
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        stop.set()
+        await asyncio.shield(task)
+        raise

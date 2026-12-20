@@ -5,14 +5,14 @@ import csv
 import json
 import sys
 import time
-from contextlib import ExitStack, closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict
 
 import serial
 
 from .csi import CsiSample, iter_csi_samples
 from .motion import MotionDetector
-from .serial_csi import SerialCsiLogger
+from .serial_csi import SerialCsiLogger, serial_lines
 
 
 def live_samples(port, baudrate, recording=None):
@@ -21,10 +21,11 @@ def live_samples(port, baudrate, recording=None):
     previous = None
     with serial.Serial(port, baudrate=baudrate, timeout=0.5) as connection:
         last_packet = time.monotonic()
+        lines = serial_lines(connection)
         while True:
             if time.monotonic() - last_packet > 5:
                 raise ValueError("Sem CSI válido há 5 s. Confira a porta e o firmware.")
-            line = connection.readline().decode("ascii", errors="replace").strip()
+            line = next(lines).decode("ascii", errors="replace").strip()
             if line.startswith("CSI_DROP,"):
                 print(line, file=sys.stderr)
             if not line.startswith(("CSI,", "CSI2,")):
@@ -70,24 +71,21 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.record and not args.port:
         parser.error("--record requer --port")
-    with ExitStack() as stack:
-        try:
-            run(args, stack)
-        except (OSError, ValueError, csv.Error) as error:
-            parser.error(str(error))
+    try:
+        with (
+            open(args.record, "x", encoding="utf-8", newline="", buffering=1)
+            if args.record
+            else nullcontext()
+        ) as recording:
+            run(args, recording)
+    except (OSError, ValueError, csv.Error) as error:
+        parser.error(str(error))
 
 
-def run(args, stack):
+def run(args, recording):
     from .report import Session
 
     detector = MotionDetector(args.calibration)
-    recording = (
-        stack.enter_context(
-            open(args.record, "x", encoding="utf-8", newline="", buffering=1)
-        )
-        if args.record
-        else None
-    )
     session = Session() if args.report else None
     samples = (
         iter_csi_samples(args.csv)

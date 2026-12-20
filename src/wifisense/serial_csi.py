@@ -13,6 +13,35 @@ from .csi import CsiSample
 from .motion import MotionDetector
 
 
+def serial_lines(connection):
+    """Read available bytes in blocks. Empty results let callers poll stop/timeout."""
+    if not hasattr(connection, "in_waiting"):
+        # File-like serial adapters may expose only a line-oriented API.
+        while True:
+            yield connection.readline()
+    buffer = bytearray()
+    discard = False
+    while True:
+        chunk = connection.read(min(8192, connection.in_waiting or 1))
+        if not chunk:
+            yield b""
+            continue
+        buffer.extend(chunk)
+        while (end := buffer.find(b"\n")) >= 0:
+            if not discard and end <= 8192:
+                yield bytes(buffer[:end])
+            else:
+                yield b""
+            del buffer[: end + 1]
+            discard = False
+        if len(buffer) > 8192:
+            buffer.clear()
+            discard = True
+        # Even a continuous stream of unterminated data must remain cancellable.
+        if buffer or discard:
+            yield b""
+
+
 class SerialCsiLogger:
     def __init__(self, port: str, output_path: str | Path, baudrate: int = 921600):
         self.port_name = port
@@ -139,8 +168,9 @@ class SerialCsiLogger:
                 file.flush()
                 pending_flush = 0
 
+                lines = serial_lines(self._serial)
                 while not self._stop.is_set():
-                    line = self._serial.readline()
+                    line = next(lines)
                     if not line:
                         continue
                     text = line.decode("utf-8", errors="replace").strip()

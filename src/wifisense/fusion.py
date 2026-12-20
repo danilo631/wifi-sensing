@@ -84,14 +84,22 @@ class Fusion:
             )
         return packets, motion
 
-    def apply(self, frame, timestamp, analysis, match, snapshot):
+    def detect_reference(self, match):
+        if self.detector is None or match is None:
+            return ()
+        ref_t, image = match
+        return self.detector.detect(
+            cv2.cvtColor(image, cv2.COLOR_BGR2RGB), ref_t // 1_000_000
+        )
+
+    def apply(
+        self, frame, timestamp, analysis, match, snapshot, *, reference_poses=None
+    ):
         source = "camera2" if self.detector else "wifi" if self.model else ""
-        ref_t, ref_poses = None, ()
-        if self.detector and match is not None:
-            ref_t, image = match
-            ref_poses = self.detector.detect(
-                cv2.cvtColor(image, cv2.COLOR_BGR2RGB), ref_t // 1_000_000
-            )
+        ref_t = match[0] if match is not None else None
+        ref_poses = (
+            self.detect_reference(match) if reference_poses is None else reference_poses
+        )
         teacher_t = ref_t if self.detector else timestamp
         teacher = ref_poses if self.detector else analysis.skeletons
         packets, motion = snapshot
