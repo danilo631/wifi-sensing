@@ -1,0 +1,11 @@
+WiFi Sensing
+Copyright 2026 WiFi Sensing contributors.
+
+The original source code, firmware, and documentation in this repository are
+licensed under the Apache License, Version 2.0. See LICENSE.
+
+Pretrained model assets are not included in this repository. Models downloaded
+at runtime remain subject to their own terms. In particular, the default
+SegFormer model points to the NVIDIA Source Code License, which restricts use
+to non-commercial research or evaluation. This notice does not grant rights
+under third-party model licenses.

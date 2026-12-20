@@ -151,14 +151,16 @@ dados ou classes ausentes fazem o treino parar com uma mensagem explicativa.
 
 ## Licença e modelos de terceiros
 
-O código original deste projeto está sob Apache-2.0; consulte [LICENSE](./LICENSE).
+O código original deste projeto está sob Apache-2.0; consulte [LICENSE](./LICENSE)
+e [NOTICE](./NOTICE).
 Os pesos do SegFormer são baixados separadamente e não são redistribuídos aqui.
 O modelo publicado em `nvidia/segformer-b0-finetuned-ade-512-512` aponta para a
 NVIDIA Source Code License, que limita o uso do modelo a pesquisa/avaliação não
 comercial; leia a [licença original](https://github.com/NVlabs/SegFormer/blob/master/LICENSE)
 antes de usá-lo. Os modelos e bibliotecas MediaPipe também permanecem sujeitos
 às respectivas licenças de terceiros. A licença Apache-2.0 deste repositório
-não substitui nem amplia essas licenças.
+não substitui nem amplia essas licenças. Este aviso é informativo, não
+aconselhamento jurídico.
 
 ## Uso responsável
 
