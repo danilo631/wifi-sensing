@@ -8,14 +8,29 @@ variações do sinal Wi-Fi, com foco em modelos pequenos de rede neural.
 > depende dos sensores, do ambiente e dos dados disponíveis. A câmera neste
 > protótipo fornece segmentação visual; ela não transforma RSSI em CSI.
 
-## Estado do projeto
+## Câmeras, CSI e projeção de esqueletos
 
-Protótipo executável: recebe vídeo de uma câmera Android, segmenta paredes e
-marca centros de regiões de objetos. MediaPipe acrescenta keypoints 2D e linhas
-do esqueleto somente para pessoas visíveis pela câmera. Salva vídeo anotado,
-observações visuais e CSI recebido pela serial de um ESP32 clássico. A inferência
-de objetos ainda é visual; o modelo de Wi-Fi sensing precisa ser treinado com
-dados coletados.
+Combine o ESP32 com webcam USB, câmera de rede ou celular. A imagem mostra
+a pose da câmera principal em verde. Uma câmera de referência com visão do
+outro lado da parede permite projetar em ciano os pontos que ela observa.
+O modo experimental em laranja usa um modelo local de 17 articulações
+treinado com CSI e rótulos visuais de uma pessoa. O modelo só é habilitado
+se passar pela validação em sessões separadas.
+
+**A projeção 2D não confirma presença atrás da parede.** Não há pesos de
+pose Wi-Fi pré-treinados no repositório. Sem uma referência ou um modelo
+aprovado, a captura mostra apenas a análise visual e o estado do sinal.
+
+Depois da [instalação](#desenvolvimento), abra `wifisense-gui` ou use:
+
+```bash
+python -m wifisense --camera 0 --serial-port COM4
+python -m wifisense --camera 0 --reference-camera 1 --wall-box auto --serial-port COM4
+```
+
+Consulte o [guia de câmeras, treino e projeção](docs/pose.md) para configurar
+a área da parede, gravar as quatro modalidades de treino e validação,
+interpretar as métricas e projetar pelo CSI sem a segunda câmera.
 
 ## Movimento por CSI sem câmera
 
@@ -92,7 +107,9 @@ O mapa representa subportadoras ao longo da captura e não indica posição fís
 
 ## Desenvolvimento
 
-Requer Python 3.10 ou superior. No Windows/PowerShell:
+Requer Python 3.10 ou superior. No Linux, confira se o Tk e as bibliotecas
+gráficas do MediaPipe estão instalados (em Debian, `python3-tk` e `libgles2`).
+No Windows/PowerShell:
 
 ```bash
 python -m venv .venv
@@ -111,7 +128,7 @@ no computador, sem enviar quadros a serviços externos. Em CPU, o SegFormer usa
 entrada 320×320 e duas threads para reduzir latência. O pose estima até três
 esqueletos 2D; a precisão com várias pessoas no quadro não é garantida.
 
-## Câmera Android
+## Câmera USB, IP ou Android
 
 Inicie a interface gráfica:
 
@@ -124,14 +141,14 @@ pessoas visíveis, contagem de quadros e CSI recebidos, e controla início/parad
 da captura. As observações incluem `skeletons_json` com coordenadas normalizadas.
 Essa visualização é semântica por quadro, não uma planta métrica nem SLAM.
 
-Instale um app de câmera IP que exponha um stream MJPEG (por exemplo, IP
+Para usar o celular, instale um app de câmera IP que exponha um stream MJPEG (por exemplo, IP
 Webcam), inicie o servidor e use o endereço mostrado pelo app:
 
 ```powershell
 .\.venv\Scripts\python.exe -m wifisense --camera-url http://IP_DO_CELULAR:8080/video --serial-port COM4
 ```
 
-O celular, notebook e ESP32 precisam estar na mesma rede Wi-Fi. Pressione `q`
+Para esse exemplo, conecte o celular, notebook e ESP32 à mesma rede Wi-Fi. Pressione `q`
 na janela de vídeo para encerrar. Para executar sem janela, adicione
 `--no-display`. O programa cria uma pasta em `runs/` com `annotated.mp4`,
 `observations.csv` e `csi.csv`; `synchronized.csv` aparece quando houver
@@ -175,7 +192,7 @@ as features localmente. Consulte também a
 
 ## Treinar a rede local de CSI
 
-Na interface, escolha **Treinar / avaliar** depois de gravar sessões variadas.
+Na interface, escolha **Treinar cena** depois de gravar sessões variadas.
 A rede pequena aprende correlações entre CSI e rótulos pseudo-visuais de objeto
 e parede, usando magnitudes CSI, RSSI, canal e noise floor; não é uma detecção
 física garantida. A avaliação separa sessões e reporta accuracy e balanced
@@ -192,11 +209,9 @@ dados ou classes ausentes fazem o treino parar com uma mensagem explicativa.
 
 - O modelo CSI local é treinado a partir das próprias capturas; sem dados reais
   diversos e sincronizados, não há pesos pré-treinados nem previsões confiáveis.
-- CSI de um ESP32 clássico não identifica de forma confiável qual objeto está
-  atrás de uma parede, não fornece um esqueleto e não mede uma posição 3D. A rede
-  só pode aprender correlações experimentais de movimento/presença no ambiente
-  calibrado; os pontos do esqueleto vêm exclusivamente da câmera e apenas para
-  pessoas visíveis.
+- A pose CSI de uma pessoa é experimental. Um único ESP32 não determina
+  com confiabilidade posição 3D, número de pessoas ou de que lado da parede
+  ocorreu o movimento. Valide cada instalação com referência visual.
 - Wi-Fi e Bluetooth compartilham o rádio 2,4 GHz do ESP32. O firmware registra
   canal e noise floor dos pacotes CSI recebidos, em vez de varrer outras redes
   durante a captura. BLE não é ativado junto do CSI porque a coexistência por

@@ -1,78 +1,33 @@
 import csv
 import json
 import math
-import queue
 import threading
-import time
+from collections.abc import Callable
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
 
 import cv2
 import numpy as np
 
+from wifisense.camera import (
+    ReferenceFrames,
+    VideoReader,
+    _LatestFrameReader,
+    camera_source,
+    is_file,
+    open_reader,
+)
 from wifisense.csi import synchronize_observations
+from wifisense.fusion import Fusion, wall_box
+from wifisense.pose import ROLES, PosePredictor
 from wifisense.serial_csi import SerialCsiLogger
 from wifisense.train import CsiModelPredictor, CsiPrediction
-from wifisense.vision import SceneSegmenter, draw_analysis, draw_status
-
-
-class _LatestFrameReader:
-    def __init__(self, capture: cv2.VideoCapture) -> None:
-        self.capture = capture
-        self.frames: queue.Queue[tuple[int, np.ndarray]] = queue.Queue(maxsize=1)
-        self.error: Exception | None = None
-        self._stop = threading.Event()
-        self._thread = threading.Thread(
-            target=self._read_loop,
-            name="wifi-sensing-camera-reader",
-            daemon=True,
-        )
-
-    def start(self) -> None:
-        self._thread.start()
-
-    def next_frame(self, timeout: float = 0.25) -> tuple[int, np.ndarray] | None:
-        try:
-            return self.frames.get(timeout=timeout)
-        except queue.Empty:
-            if self.error is not None:
-                raise RuntimeError("O stream da câmera foi interrompido.") from self.error
-            return None
-
-    def stop(self) -> None:
-        self._stop.set()
-        self._thread.join(timeout=2)
-        if self._thread.is_alive():
-            self.capture.release()
-            self._thread.join(timeout=2)
-        if self._thread.is_alive():
-            raise RuntimeError("A thread de leitura da câmera não encerrou.")
-
-    def _read_loop(self) -> None:
-        try:
-            while not self._stop.is_set():
-                success, frame = self.capture.read()
-                timestamp_ns = time.monotonic_ns()
-                if not success or frame is None:
-                    if not self._stop.is_set():
-                        self.error = RuntimeError("O stream da câmera terminou.")
-                    return
-
-                try:
-                    self.frames.put_nowait((timestamp_ns, frame))
-                except queue.Full:
-                    try:
-                        self.frames.get_nowait()
-                    except queue.Empty:
-                        pass
-                    self.frames.put_nowait((timestamp_ns, frame))
-        except Exception as error:
-            self.error = error
+from wifisense.vision import PoseCamera, SceneSegmenter, draw_analysis, draw_status
 
 
 def run_camera(
-    camera_url: str,
+    camera_url: str | int,
     output_dir: str | Path | None = None,
     model_id: str | None = None,
     output_fps: float = 10,
@@ -86,7 +41,33 @@ def run_camera(
         None,
     ]
     | None = None,
+    *,
+    reference_camera: str | int | None = None,
+    projection_box: str | None = None,
+    mirror: bool = False,
+    pose_session: str = "",
+    pose_model: str | Path | None = None,
 ) -> Path:
+    source = camera_source(camera_url)
+    secondary = (
+        camera_source(reference_camera) if reference_camera is not None else None
+    )
+    if secondary is not None:
+        if secondary == source:
+            raise ValueError("Escolha duas câmeras diferentes.")
+        if is_file(source) != is_file(secondary):
+            raise ValueError("Use duas fontes ao vivo ou dois vídeos.")
+    if is_file(source) and serial_port:
+        raise ValueError("O CSI serial ao vivo requer uma câmera ao vivo.")
+    if pose_session and (pose_session not in ROLES or not serial_port or pose_model):
+        raise ValueError("Sessão de pose requer ESP32 e captura sem modelo de pose.")
+    if pose_model and (not serial_port or secondary is not None or not projection_box):
+        raise ValueError(
+            "Inferência de pose requer ESP32, área de projeção e câmera principal apenas."
+        )
+    if projection_box and secondary is None and not pose_model:
+        raise ValueError("A projeção requer câmera de referência ou modelo de pose.")
+    box = wall_box(projection_box) if projection_box else None
     if not math.isfinite(output_fps) or output_fps <= 0:
         raise ValueError("A taxa de quadros de saída deve ser maior que zero.")
     if not math.isfinite(sync_tolerance_ms) or sync_tolerance_ms < 0:
@@ -97,19 +78,14 @@ def run_camera(
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    segmenter = SceneSegmenter(model_id) if model_id else SceneSegmenter()
-    capture = cv2.VideoCapture(camera_url)
-    if not capture.isOpened():
-        capture.release()
-        segmenter.close()
-        raise RuntimeError(
-            f"Não foi possível abrir o stream {camera_url!r}. "
-            "Confira o IP, a URL e se o stream está ativo no celular."
+    if any(
+        (output_dir / name).exists()
+        for name in ("observations.csv", "csi.csv", "annotated.mp4", "synchronized.csv")
+    ):
+        raise ValueError(
+            "Escolha uma nova pasta de saída para não sobrescrever a captura."
         )
-    capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    frame_reader = _LatestFrameReader(capture)
-    frame_reader.start()
-
+    pose_predictor = PosePredictor(pose_model) if pose_model else None
     writer = None
     csi_logger = None
     csi_predictor = None
@@ -119,17 +95,33 @@ def run_camera(
     previous_annotated: np.ndarray | None = None
     observations_path = output_dir / "observations.csv"
 
-    try:
+    with ExitStack() as stack:
+        segmenter = SceneSegmenter(model_id) if model_id else SceneSegmenter()
+        stack.callback(segmenter.close)
+        ref_pose = None
+        reference = None
+        if secondary is not None:
+            ref_pose = PoseCamera()
+            stack.callback(ref_pose.close)
+            reference = ReferenceFrames(open_reader(stack, secondary))
+        frame_reader = open_reader(stack, source, _LatestFrameReader)
+        if show_window:
+            stack.callback(cv2.destroyAllWindows)
         if serial_port:
             csi_logger = SerialCsiLogger(
                 serial_port,
                 output_dir / "csi.csv",
             )
             csi_logger.start()
+            stack.callback(csi_logger.stop)
             model_path = Path("runs/models/csi_scene_model.pt")
             if model_path.is_file():
                 csi_predictor = CsiModelPredictor.from_file(model_path)
 
+        tolerance = round(sync_tolerance_ms * 1_000_000)
+        fusion = Fusion(
+            csi_logger, ref_pose, pose_predictor, box, mirror, pose_session, tolerance
+        )
         with observations_path.open("w", newline="", encoding="utf-8") as file:
             fields = [
                 "frame_index",
@@ -138,6 +130,16 @@ def run_camera(
                 "wall_fraction",
                 "points_json",
                 "skeletons_json",
+                "motion",
+                "reference_timestamp_ns",
+                "reference_skeletons_json",
+                "projection_source",
+                "projected_skeletons_json",
+                "wifi_presence_score",
+                "pose_session",
+                "pose_csi_ns",
+                "pose_input_json",
+                "pose_target_json",
             ]
             observations = csv.DictWriter(file, fieldnames=fields)
             observations.writeheader()
@@ -151,6 +153,8 @@ def run_camera(
                     ) from csi_logger.error
                 frame_item = frame_reader.next_frame()
                 if frame_item is None:
+                    if isinstance(frame_reader, VideoReader):
+                        break
                     if stop_event is not None and stop_event.is_set():
                         break
                     continue
@@ -158,16 +162,21 @@ def run_camera(
                 matched_sample = (
                     csi_logger.nearest_sample(
                         timestamp_ns,
-                        round(sync_tolerance_ms * 1_000_000),
+                        tolerance,
                     )
                     if csi_logger is not None
                     else None
                 )
+                paired = reference.match(timestamp_ns, tolerance) if reference else None
+                snapshot = fusion.snapshot(timestamp_ns, paired)
                 analysis = segmenter.analyze(
                     frame,
                     timestamp_ms=timestamp_ns // 1_000_000,
                 )
-                annotated = frame
+                annotated = draw_analysis(frame, analysis)
+                details = fusion.apply(
+                    annotated, timestamp_ns, analysis, paired, snapshot
+                )
                 prediction = None
                 csi_delta_ms = None
                 if matched_sample is not None:
@@ -180,7 +189,7 @@ def run_camera(
                     if csi_delta_ms is None:
                         csi_status = "CSI sem amostra sincronizada"
                     else:
-                        csi_status = f"CSI sincronizado | Δt {csi_delta_ms:.1f} ms"
+                        csi_status = f"CSI sincronizado | dt {csi_delta_ms:.1f} ms"
                     if prediction is not None:
                         wall_label = "sim" if prediction.wall_visible else "não"
                         csi_status += (
@@ -188,8 +197,9 @@ def run_camera(
                             f"{prediction.object_confidence:.0%}"
                             f" | parede {wall_label}"
                         )
+                    if details["motion"]:
+                        csi_status += " | " + details["motion"]
                     annotated = draw_status(annotated, csi_status)
-                annotated = draw_analysis(annotated, analysis)
 
                 if writer is None:
                     height, width = annotated.shape[:2]
@@ -199,6 +209,7 @@ def run_camera(
                         output_fps,
                         (width, height),
                     )
+                    stack.callback(writer.release)
                     if not writer.isOpened():
                         raise RuntimeError(
                             "Não foi possível criar annotated.mp4 com o codec mp4v."
@@ -206,7 +217,9 @@ def run_camera(
                     recording_start_ns = timestamp_ns
 
                 if recording_start_ns is None:
-                    raise RuntimeError("Não foi possível inicializar o relógio do vídeo.")
+                    raise RuntimeError(
+                        "Não foi possível inicializar o relógio do vídeo."
+                    )
                 target_frame_index = round(
                     (timestamp_ns - recording_start_ns) * output_fps / 1_000_000_000
                 )
@@ -220,6 +233,7 @@ def run_camera(
                 previous_annotated = annotated
                 observations.writerow(
                     {
+                        **details,
                         "frame_index": frame_count,
                         "timestamp_ns": timestamp_ns,
                         "session_label": session_label,
@@ -269,25 +283,8 @@ def run_camera(
                     cv2.imshow("WiFi Sensing - camera", annotated)
                     if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
                         break
-    finally:
-        reader_error = None
-        try:
-            frame_reader.stop()
-        except RuntimeError as error:
-            reader_error = error
-        finally:
-            capture.release()
-            if writer is not None:
-                writer.release()
-            if show_window:
-                cv2.destroyAllWindows()
-            try:
-                if csi_logger is not None:
-                    csi_logger.stop()
-            finally:
-                segmenter.close()
-        if reader_error is not None:
-            raise reader_error
+        if not frame_count and isinstance(frame_reader, VideoReader):
+            raise ValueError("O vídeo não forneceu nenhum quadro.")
 
     if csi_logger is not None:
         if csi_logger.sample_count:

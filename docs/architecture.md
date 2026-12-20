@@ -1,6 +1,6 @@
 # Arquitetura
 
-O protótipo combina vídeo Android, segmentação local e amostras CSI de um ESP32
+O protótipo combina vídeo USB ou IP, segmentação local e amostras CSI de um ESP32
 clássico ligado por USB ao notebook. A Intel AC 9462 não é usada como sensor
 CSI.
 
@@ -8,12 +8,12 @@ CSI.
 
 1. **ESP32:** conecta ao ponto de acesso, recebe pacotes Wi-Fi, coleta CSI pela
    API do ESP-IDF e transmite os bytes I/Q pela serial USB.
-2. **Câmera:** lê o stream MJPEG do celular via OpenCV.
+2. **Câmera:** lê webcam, HTTP(S), RTSP(S) ou vídeo local via OpenCV. A segunda fonte opcional tem seu próprio detector de pose.
 3. **Visão:** SegFormer B0/ADE20K segmenta paredes e regiões de classes
    conhecidas; um ponto marca o centro de cada componente conectado. MediaPipe
    Pose Lite estima landmarks 2D e desenha esqueletos para pessoas visíveis na
-   câmera. Os landmarks normalizados são guardados em `skeletons_json`; não há
-   identificação nem pose inferida pelo Wi-Fi.
+   câmera. Os landmarks normalizados são guardados em `skeletons_json`.
+   A referência opcional fica separada em `reference_skeletons_json`.
 4. **Sincronização ao vivo:** uma fila de um quadro descarta vídeo atrasado;
    timestamps monotônicos do notebook e do ESP32 (convertidos por um offset
    estimado no primeiro pacote serial) permitem associar cada quadro à amostra
@@ -32,11 +32,20 @@ CSI.
    de objeto e parede. A validação reserva sessões inteiras e inclui accuracy
    balanceada.
 
+9. **Pose via CSI:** uma rede de regressão usa oito pacotes de CSI por exemplo
+   e aprende presença, visibilidade e 17 pontos a partir de uma câmera fixa.
+   O instante da última amostra causal é registrado em `pose_csi_ns`, distinto
+   da junção por proximidade em `synchronized.csv`. A captura de treino é
+   explícita e não usa projeções como rótulos. Veja o [protocolo](pose.md).
+10. **Projeção:** a referência ao vivo ou o modelo CSI validado determina a
+    pose. O desenho usa um retângulo manual ou a maior máscara de parede.
+    A origem e os pontos projetados ficam em colunas próprias.
+
 ## Limites
 
-Os pontos e esqueletos são coordenadas 2D provenientes da câmera, não deteções
-por Wi-Fi. A pose funciona apenas em pessoas visíveis; várias pessoas no mesmo
-quadro não têm precisão garantida. Segmentação semântica não separa
+Os pontos e esqueletos são coordenadas 2D. A pose visual exige linha de
+visão e pode falhar em cenas com várias pessoas. A pose CSI experimental
+envolve apenas uma pessoa e não determina profundidade. Segmentação semântica não separa
 necessariamente instâncias encostadas. O overlay CSI mostra o estado/delta do
 pareamento; uma classe prevista pela rede CSI só aparece depois do treino local.
 O ESP32 registra CSI e magnitudes I/Q. O projeto inclui um treinador local, mas

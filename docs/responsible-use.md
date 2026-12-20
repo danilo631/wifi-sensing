@@ -8,8 +8,9 @@ operacionais, médicas, legais, de emprego, acesso ou proteção física.
 
 - CSI de um ESP32 pode apoiar experimentos de presença e movimento no ambiente
   calibrado, mas não identifica de forma confiável pessoas ou objetos atrás de
-  paredes, não produz esqueletos e não informa uma posição 3D.
-- Pontos e esqueletos são estimativas visuais 2D de pessoas visíveis à câmera.
+  paredes nem informa uma posição 3D. Uma pose inferida pelo modelo CSI
+  é uma hipótese aprendida, sujeita a erros mesmo após a validação local.
+- Pontos e esqueletos das câmeras são estimativas visuais 2D de pessoas visíveis à câmera.
   Podem falhar por oclusão, iluminação, enquadramento, diversidade corporal ou
   movimento; não identificam a pessoa.
 - Rótulos de treino derivados da segmentação visual são pseudo-rótulos. Métricas

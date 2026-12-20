@@ -4,7 +4,7 @@ import time
 
 import numpy as np
 
-import wifisense.pipeline as pipeline
+from wifisense import pipeline
 from wifisense.pipeline import _LatestFrameReader
 from wifisense.serial_csi import SerialCsiLogger
 from wifisense.vision import (
@@ -156,9 +156,7 @@ def test_pipeline_records_camera_points_and_live_csi_sync(tmp_path, monkeypatch)
                 wall_mask=np.zeros(frame.shape[:2], dtype=np.uint8),
                 wall_fraction=0.0,
                 points=[ObjectPoint("person", 32, 32, 100)],
-                skeletons=(
-                    PoseSkeleton((PoseKeypoint(0, 0.5, 0.5, 0.9),)),
-                ),
+                skeletons=(PoseSkeleton((PoseKeypoint(0, 0.5, 0.5, 0.9),)),),
             )
 
         def close(self):
@@ -176,6 +174,9 @@ def test_pipeline_records_camera_points_and_live_csi_sync(tmp_path, monkeypatch)
 
         def start(self):
             return None
+
+        def recent_window(self, timestamp_ns, tolerance_ns, size):
+            return [], "calibrando"
 
         def nearest_sample(self, timestamp_ns, tolerance_ns):
             return {"amplitude_0": 1.0, "rssi": -45.0}, 5_000_000
@@ -205,9 +206,7 @@ def test_pipeline_records_camera_points_and_live_csi_sync(tmp_path, monkeypatch)
     monkeypatch.setattr(
         pipeline,
         "draw_status",
-        lambda frame, text: (
-            csi_statuses.append(text) or draw_status(frame, text)
-        ),
+        lambda frame, text: csi_statuses.append(text) or draw_status(frame, text),
     )
     monkeypatch.setattr(pipeline, "synchronize_observations", lambda *args, **kwargs: 1)
 
@@ -217,8 +216,8 @@ def test_pipeline_records_camera_points_and_live_csi_sync(tmp_path, monkeypatch)
         serial_port="COM4",
         show_window=False,
         stop_event=stop_event,
-        on_frame=lambda frame, index, csi_count, delta_ms, prediction: callback_frames.append(
-            (frame, index, csi_count, delta_ms, prediction)
+        on_frame=lambda frame, index, csi_count, delta_ms, prediction: (
+            callback_frames.append((frame, index, csi_count, delta_ms, prediction))
         ),
     )
 
@@ -226,7 +225,7 @@ def test_pipeline_records_camera_points_and_live_csi_sync(tmp_path, monkeypatch)
     assert len(written_frames) == 3
     assert len(callback_frames) == 2
     assert callback_frames[0][2:] == (1, 5.0, None)
-    assert csi_statuses == ["CSI sincronizado | Δt 5.0 ms"] * 2
+    assert csi_statuses == ["CSI sincronizado | dt 5.0 ms | calibrando"] * 2
     assert written_frames[0][32, 37].tolist() == [0, 0, 255]
     with (output_dir / "observations.csv").open(newline="", encoding="utf-8") as file:
         row = next(csv.DictReader(file))
