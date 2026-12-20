@@ -1,0 +1,11 @@
+menu "WiFi Sensing"
+
+config WIFI_SENSING_SSID
+    string "Wi-Fi network SSID"
+    default ""
+
+config WIFI_SENSING_PASSWORD
+    string "Wi-Fi network password"
+    default ""
+
+endmenu

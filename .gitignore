@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+runs/
+
+# Local data and model artifacts
+data/*
+!data/README.md
+!data/.gitkeep
+firmware/esp32-csi/sdkconfig
+firmware/esp32-csi/sdkconfig.old
+eim_config.toml
+*.pt
+*.pth
+*.onnx
+*.tflite
+
+# Editors and operating systems
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

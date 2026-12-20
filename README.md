@@ -1,0 +1,183 @@
+# WiFi Sensing
+
+Projeto open source para pesquisar detecção e classificação experimental usando
+variações do sinal Wi-Fi, com foco em modelos pequenos de rede neural.
+
+> WiFi sensing não é equivalente a uma câmera: o sinal pode ajudar a inferir
+> presença, movimento ou padrões aprendidos, mas a identificação de objetos
+> depende dos sensores, do ambiente e dos dados disponíveis. A câmera neste
+> protótipo fornece segmentação visual; ela não transforma RSSI em CSI.
+
+## Estado do projeto
+
+Protótipo executável: recebe vídeo de uma câmera Android, segmenta paredes e
+marca centros de regiões de objetos. MediaPipe acrescenta keypoints 2D e linhas
+do esqueleto somente para pessoas visíveis pela câmera. Salva vídeo anotado,
+observações visuais e CSI recebido pela serial de um ESP32 clássico. A inferência
+de objetos ainda é visual; o modelo de Wi-Fi sensing precisa ser treinado com
+dados coletados.
+
+## Estrutura
+
+```text
+.
+├── data/                  # Capturas locais ignoradas pelo Git
+├── docs/                  # Arquitetura e limitações de hardware
+├── firmware/esp32-csi/    # Firmware ESP-IDF para ESP32 clássico
+├── src/wifisense/         # Captura, segmentação e sincronização
+└── tests/                # Testes automatizados
+```
+
+## Desenvolvimento
+
+Requer Python 3.10 ou superior. No Windows/PowerShell:
+
+```bash
+python -m venv .venv
+```
+
+```bash
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\wifisense-gui.exe
+```
+
+PyTorch, MediaPipe e os modelos ocupam espaço. Na primeira captura, os pesos do
+SegFormer B0 são baixados pelo cache local do Hugging Face; o modelo MediaPipe
+Pose Lite é baixado para cache local e validado por SHA-256. A inferência roda
+no computador, sem enviar quadros a serviços externos. Em CPU, o SegFormer usa
+entrada 320×320 e duas threads para reduzir latência. O pose estima até três
+esqueletos 2D; a precisão com várias pessoas no quadro não é garantida.
+
+## Câmera Android
+
+Inicie a interface gráfica:
+
+```powershell
+.\.venv\Scripts\wifisense-gui.exe
+```
+
+Ela mostra a segmentação visual da parede, pontos dos objetos, esqueletos de
+pessoas visíveis, contagem de quadros e CSI recebidos, e controla início/parada
+da captura. As observações incluem `skeletons_json` com coordenadas normalizadas.
+Essa visualização é semântica por quadro, não uma planta métrica nem SLAM.
+
+Instale um app de câmera IP que exponha um stream MJPEG (por exemplo, IP
+Webcam), inicie o servidor e use o endereço mostrado pelo app:
+
+```powershell
+.\.venv\Scripts\python.exe -m wifisense --camera-url http://IP_DO_CELULAR:8080/video --serial-port COM4
+```
+
+O celular, notebook e ESP32 precisam estar na mesma rede Wi-Fi. Pressione `q`
+na janela de vídeo para encerrar. Para executar sem janela, adicione
+`--no-display`. O programa cria uma pasta em `runs/` com `annotated.mp4`,
+`observations.csv` e `csi.csv`; `synchronized.csv` aparece quando houver
+amostras CSI válidas.
+
+O vídeo usa timestamps monotônicos de chegada ao OpenCV; o relógio monotônico do
+ESP32 é convertido para o mesmo eixo usando o primeiro pacote serial como
+referência. Um buffer de quadro único descarta imagens atrasadas para manter a
+prévia ao vivo; a gravação preenche os intervalos entre quadros processados para
+preservar a duração real. O vídeo anotado inclui os pontos da segmentação
+(pessoas em vermelho), o esqueleto estimado pela câmera e o estado/delta da
+amostra CSI sincronizada. O
+pareamento usa o quadro e a amostra mais próximos dentro da tolerância
+configurada; a latência inicial da serial significa que não é sincronização
+física de precisão de laboratório.
+
+## Firmware CSI no ESP32 clássico
+
+Instale o ESP-IDF para o alvo ESP32. No terminal ESP-IDF, configure as
+credenciais sem gravá-las no Git, compile e grave o firmware:
+
+```powershell
+idf.py -C firmware\esp32-csi set-target esp32
+idf.py -C firmware\esp32-csi menuconfig
+idf.py -C firmware\esp32-csi build
+idf.py -C firmware\esp32-csi -p COM4 flash
+```
+
+Em `menuconfig`, preencha **WiFi Sensing → Wi-Fi network SSID / password**.
+Depois de gravar, feche o monitor serial do ESP-IDF e inicie o programa Python
+com a mesma porta COM. Use uma rede de 2,4 GHz acessível ao ESP32. O firmware
+conecta ao ponto de acesso, habilita CSI/promiscuous mode e envia amostras I/Q
+pela serial. O notebook conserva bytes I/Q, RSSI, canal e noise floor dos
+pacotes recebidos; não registra SSID nem MAC de terceiros. Se o firmware marcar
+o prefixo de quatro bytes como inválido, ele é excluído das magnitudes. A
+sincronização percorre o CSV em fluxo para evitar
+carregar a captura CSI inteira na memória. O número de subportadoras pode variar
+entre pacotes; o treinador interpola cada vetor para 64 magnitudes e normaliza
+as features localmente. Consulte também a
+[documentação oficial de CSI do ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-guides/wifi-driver/wifi-vendor-features.html#wi-fi-channel-state-information-configure).
+
+## Treinar a rede local de CSI
+
+Na interface, escolha **Treinar / avaliar** depois de gravar sessões variadas.
+A rede pequena aprende correlações entre CSI e rótulos pseudo-visuais de objeto
+e parede, usando magnitudes CSI, RSSI, canal e noise floor; não é uma detecção
+física garantida. A avaliação separa sessões e reporta accuracy e balanced
+accuracy para reduzir a chance de uma classe majoritária esconder falhas. Grave
+cada classe e condição em sessões diferentes antes de interpretar as métricas.
+Modelos locais do formato anterior continuam carregáveis, mas não usam canal nem
+noise floor até serem retreinados.
+
+Esses rótulos são pseudo-rótulos visuais, não ground truth; os resultados
+dependem da qualidade da segmentação e da diversidade das capturas. Poucos
+dados ou classes ausentes fazem o treino parar com uma mensagem explicativa.
+
+## Limites e próximos passos
+
+- O modelo CSI local é treinado a partir das próprias capturas; sem dados reais
+  diversos e sincronizados, não há pesos pré-treinados nem previsões confiáveis.
+- CSI de um ESP32 clássico não identifica de forma confiável qual objeto está
+  atrás de uma parede, não fornece um esqueleto e não mede uma posição 3D. A rede
+  só pode aprender correlações experimentais de movimento/presença no ambiente
+  calibrado; os pontos do esqueleto vêm exclusivamente da câmera e apenas para
+  pessoas visíveis.
+- Wi-Fi e Bluetooth compartilham o rádio 2,4 GHz do ESP32. O firmware registra
+  canal e noise floor dos pacotes CSI recebidos, em vez de varrer outras redes
+  durante a captura. BLE não é ativado junto do CSI porque a coexistência por
+  divisão de tempo pode interromper os dois fluxos; qualquer modo BLE futuro
+  precisa ser medido separadamente e não deve identificar dispositivos.
+- O ESP32 clássico é o coletor CSI deste protótipo. A ferramenta CSI clássica
+  para Intel usa a placa 5300 e drivers Linux modificados; o AC 9462 não é
+  usado aqui.
+- O SegFormer B0 classifica pixels, não instâncias: objetos da mesma classe que
+  se tocam podem virar uma única região, e objetos desconhecidos podem não ser
+  reconhecidos.
+- Treinar/avaliar o modelo Wi-Fi com capturas rotuladas e consentidas.
+- Avaliar privacidade, consentimento e limites de uso dos dados coletados.
+
+## Licença e modelos de terceiros
+
+O código original deste projeto está sob Apache-2.0; consulte [LICENSE](./LICENSE).
+Os pesos do SegFormer são baixados separadamente e não são redistribuídos aqui.
+O modelo publicado em `nvidia/segformer-b0-finetuned-ade-512-512` aponta para a
+NVIDIA Source Code License, que limita o uso do modelo a pesquisa/avaliação não
+comercial; leia a [licença original](https://github.com/NVlabs/SegFormer/blob/master/LICENSE)
+antes de usá-lo. Os modelos e bibliotecas MediaPipe também permanecem sujeitos
+às respectivas licenças de terceiros. A licença Apache-2.0 deste repositório
+não substitui nem amplia essas licenças.
+
+## Uso responsável
+
+Leia [docs/responsible-use.md](./docs/responsible-use.md) antes de coletar
+imagens ou sinais de outras pessoas. O programa não envia quadros de câmera a
+serviços de inferência; o primeiro uso baixa modelos dos fornecedores indicados.
+Capturas, configurações locais do ESP-IDF e credenciais não devem ser publicadas.
+
+## Referências técnicas
+
+- [Espressif ESP-CSI](https://github.com/espressif/esp-csi) — exemplos oficiais
+  de captura, análise e detecção experimental de presença/movimento (Apache-2.0).
+- [MediaPipe Pose Landmarker](https://developers.google.com/edge/mediapipe/solutions/vision/pose_landmarker)
+  — landmarks corporais 2D/3D estimados de imagens.
+- [Coexistência RF do ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-guides/coexist.html)
+  — Wi-Fi e BLE compartilham o rádio e podem competir por janelas de recepção.
+
+## Contribuições
+
+Discussões, issues e contribuições são bem-vindas. Antes de enviar dados,
+confirme que a coleta foi feita com consentimento e não inclua capturas que
+identifiquem pessoas.

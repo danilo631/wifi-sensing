@@ -1,0 +1,348 @@
+import hashlib
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import mediapipe as mp
+import numpy as np
+import torch
+from transformers import AutoImageProcessor, SegformerForSemanticSegmentation
+
+
+MODEL_ID = "nvidia/segformer-b0-finetuned-ade-512-512"
+POSE_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+    "pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
+)
+POSE_MODEL_SHA256 = "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a"
+POSE_VISIBILITY_THRESHOLD = 0.5
+
+_POSE_CONNECTIONS = (
+    (11, 12),
+    (11, 13),
+    (13, 15),
+    (12, 14),
+    (14, 16),
+    (11, 23),
+    (12, 24),
+    (23, 24),
+    (23, 25),
+    (25, 27),
+    (24, 26),
+    (26, 28),
+    (27, 29),
+    (29, 31),
+    (28, 30),
+    (30, 32),
+)
+
+_NON_OBJECT_LABELS = {
+    "building",
+    "ceiling",
+    "cloud",
+    "earth",
+    "field",
+    "floor",
+    "grass",
+    "hill",
+    "land",
+    "lake",
+    "mountain",
+    "plant",
+    "road",
+    "rock",
+    "sand",
+    "sea",
+    "sidewalk",
+    "sky",
+    "snow",
+    "tree",
+    "wall",
+    "water",
+}
+
+
+@dataclass(frozen=True)
+class ObjectPoint:
+    label: str
+    x: int
+    y: int
+    area_pixels: int
+
+
+@dataclass(frozen=True)
+class PoseKeypoint:
+    index: int
+    x: float
+    y: float
+    visibility: float
+
+
+@dataclass(frozen=True)
+class PoseSkeleton:
+    keypoints: tuple[PoseKeypoint, ...]
+
+
+@dataclass(frozen=True)
+class SceneAnalysis:
+    wall_mask: np.ndarray
+    wall_fraction: float
+    points: list[ObjectPoint]
+    skeletons: tuple[PoseSkeleton, ...] = field(default_factory=tuple)
+
+
+def _pose_model_path() -> Path:
+    path = Path.home() / ".cache" / "wifisense" / "pose_landmarker_lite.task"
+    if path.is_file():
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if digest != POSE_MODEL_SHA256:
+            raise ValueError(f"Hash inválido no modelo de pose local: {path}.")
+        return path
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_suffix(".task.tmp")
+    digest = hashlib.sha256()
+    try:
+        with urllib.request.urlopen(POSE_MODEL_URL, timeout=30) as response:
+            with temporary_path.open("wb") as model_file:
+                while chunk := response.read(64 * 1024):
+                    model_file.write(chunk)
+                    digest.update(chunk)
+    except (OSError, urllib.error.URLError) as error:
+        temporary_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            "Não foi possível baixar o modelo local de pose do MediaPipe."
+        ) from error
+
+    if digest.hexdigest() != POSE_MODEL_SHA256:
+        temporary_path.unlink(missing_ok=True)
+        raise ValueError("O SHA-256 do modelo de pose baixado não confere.")
+
+    temporary_path.replace(path)
+    return path
+
+
+class SceneSegmenter:
+    def __init__(
+        self,
+        model_id: str = MODEL_ID,
+        pose_model_path: str | Path | None = None,
+    ) -> None:
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.processor = AutoImageProcessor.from_pretrained(model_id)
+        if self.device.type == "cpu":
+            torch.set_num_threads(min(2, torch.get_num_threads()))
+            self.processor.size = {"height": 320, "width": 320}
+        self.model = SegformerForSemanticSegmentation.from_pretrained(
+            model_id,
+            use_safetensors=True,
+        ).to(self.device)
+        self.model.eval()
+
+        self.labels = {
+            int(class_id): str(label).strip().lower()
+            for class_id, label in self.model.config.id2label.items()
+        }
+        wall_ids = [
+            class_id for class_id, label in self.labels.items() if label == "wall"
+        ]
+        if not wall_ids:
+            raise ValueError(f"O modelo {model_id!r} não contém a classe 'wall'.")
+        self.wall_id = wall_ids[0]
+        options = mp.tasks.vision.PoseLandmarkerOptions(
+            base_options=mp.tasks.BaseOptions(
+                model_asset_path=str(pose_model_path or _pose_model_path())
+            ),
+            running_mode=mp.tasks.vision.RunningMode.VIDEO,
+            num_poses=3,
+            min_pose_detection_confidence=0.5,
+            min_pose_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
+        self.pose_landmarker = mp.tasks.vision.PoseLandmarker.create_from_options(
+            options
+        )
+        self._last_pose_timestamp_ms: int | None = None
+
+    def analyze(
+        self,
+        frame_bgr: np.ndarray,
+        timestamp_ms: int | None = None,
+    ) -> SceneAnalysis:
+        if frame_bgr is None or frame_bgr.size == 0:
+            raise ValueError("O quadro recebido está vazio.")
+
+        frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        inputs = self.processor(images=frame_rgb, return_tensors="pt")
+        inputs = {name: tensor.to(self.device) for name, tensor in inputs.items()}
+
+        with torch.inference_mode():
+            logits = self.model(**inputs).logits
+            labels = logits.argmax(dim=1)[0].cpu().numpy().astype(np.uint8)
+
+        frame_height, frame_width = frame_bgr.shape[:2]
+        small_height, small_width = labels.shape
+        wall_small = (labels == self.wall_id).astype(np.uint8)
+        wall_mask = cv2.resize(
+            wall_small,
+            (frame_width, frame_height),
+            interpolation=cv2.INTER_NEAREST,
+        )
+        wall_fraction = float(wall_small.mean())
+        min_component_area = max(2, int(labels.size * 0.001))
+        points = []
+
+        for class_id in np.unique(labels):
+            class_id = int(class_id)
+            label = self.labels.get(class_id, f"class_{class_id}")
+            if class_id == self.wall_id or label in _NON_OBJECT_LABELS:
+                continue
+
+            binary = (labels == class_id).astype(np.uint8)
+            component_count, _, stats, centroids = cv2.connectedComponentsWithStats(
+                binary,
+                connectivity=8,
+            )
+            for component_id in range(1, component_count):
+                area = int(stats[component_id, cv2.CC_STAT_AREA])
+                if area < min_component_area:
+                    continue
+                center_x, center_y = centroids[component_id]
+                points.append(
+                    ObjectPoint(
+                        label=label,
+                        x=min(
+                            frame_width - 1,
+                            round(center_x * frame_width / small_width),
+                        ),
+                        y=min(
+                            frame_height - 1,
+                            round(center_y * frame_height / small_height),
+                        ),
+                        area_pixels=round(
+                            area * frame_width * frame_height / labels.size
+                        ),
+                    )
+                )
+
+        if timestamp_ms is None:
+            timestamp_ms = time.monotonic_ns() // 1_000_000
+        if (
+            self._last_pose_timestamp_ms is not None
+            and timestamp_ms <= self._last_pose_timestamp_ms
+        ):
+            raise ValueError("Os timestamps de pose devem ser estritamente crescentes.")
+        self._last_pose_timestamp_ms = timestamp_ms
+        pose_result = self.pose_landmarker.detect_for_video(
+            mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb),
+            timestamp_ms,
+        )
+        skeletons = []
+        for pose in pose_result.pose_landmarks:
+            keypoints = tuple(
+                PoseKeypoint(
+                    index=index,
+                    x=min(1.0, max(0.0, float(landmark.x))),
+                    y=min(1.0, max(0.0, float(landmark.y))),
+                    visibility=float(landmark.visibility),
+                )
+                for index, landmark in enumerate(pose)
+                if float(landmark.visibility) >= POSE_VISIBILITY_THRESHOLD
+            )
+            if keypoints:
+                skeletons.append(PoseSkeleton(keypoints))
+
+        return SceneAnalysis(
+            wall_mask=wall_mask,
+            wall_fraction=wall_fraction,
+            points=points,
+            skeletons=tuple(skeletons),
+        )
+
+    def close(self) -> None:
+        self.pose_landmarker.close()
+
+
+def draw_analysis(frame_bgr: np.ndarray, analysis: SceneAnalysis) -> np.ndarray:
+    wall_layer = np.zeros_like(frame_bgr)
+    wall_layer[analysis.wall_mask > 0] = (220, 40, 180)
+    annotated = cv2.addWeighted(frame_bgr, 0.78, wall_layer, 0.22, 0)
+    frame_height, frame_width = annotated.shape[:2]
+
+    for skeleton in analysis.skeletons:
+        visible = {
+            keypoint.index: keypoint
+            for keypoint in skeleton.keypoints
+            if keypoint.visibility >= POSE_VISIBILITY_THRESHOLD
+        }
+        coordinates = {
+            index: (
+                round(keypoint.x * (frame_width - 1)),
+                round(keypoint.y * (frame_height - 1)),
+            )
+            for index, keypoint in visible.items()
+        }
+        for start, end in _POSE_CONNECTIONS:
+            if start in coordinates and end in coordinates:
+                cv2.line(
+                    annotated,
+                    coordinates[start],
+                    coordinates[end],
+                    (0, 255, 0),
+                    2,
+                    cv2.LINE_AA,
+                )
+        for coordinate in coordinates.values():
+            cv2.circle(annotated, coordinate, 3, (0, 255, 0), -1)
+
+    for point in analysis.points:
+        is_person = point.label == "person"
+        color = (0, 0, 255) if is_person else (0, 220, 255)
+        label = "Pessoa" if is_person else point.label
+        cv2.circle(annotated, (point.x, point.y), 7 if is_person else 5, color, -1)
+        if is_person:
+            cv2.circle(annotated, (point.x, point.y), 2, (255, 255, 255), -1)
+        cv2.putText(
+            annotated,
+            label,
+            (point.x + 7, point.y - 7),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
+
+    cv2.putText(
+        annotated,
+        f"Pessoas: {len(analysis.skeletons)} | "
+        f"Parede: {analysis.wall_fraction:.0%} | pontos: {len(analysis.points)}",
+        (12, 28),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.65,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    return annotated
+
+
+def draw_status(frame_bgr: np.ndarray, text: str) -> np.ndarray:
+    annotated = frame_bgr.copy()
+    height, width = annotated.shape[:2]
+    top = max(0, height - 32)
+    cv2.rectangle(annotated, (0, top), (width, height), (0, 0, 0), -1)
+    cv2.putText(
+        annotated,
+        text,
+        (10, max(18, height - 10)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        (255, 255, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    return annotated
