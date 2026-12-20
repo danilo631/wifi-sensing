@@ -115,7 +115,15 @@ class SerialCsiLogger:
                         continue
                     text = line.decode("utf-8", errors="replace").strip()
                     if text.startswith("CSI_DROP,"):
-                        self.dropped_count += int(text.split(",", 1)[1])
+                        try:
+                            count = int(text.split(",", 1)[1])
+                            if count < 0:
+                                raise ValueError
+                        except ValueError:
+                            self.invalid_count += 1
+                            self.last_invalid_error = "Contagem CSI_DROP inválida."
+                        else:
+                            self.dropped_count += count
                         continue
                     if not text.startswith(("CSI,", "CSI2,")):
                         continue
