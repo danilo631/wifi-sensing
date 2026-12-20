@@ -34,8 +34,8 @@ class MotionDetector:
         t = sample.timestamp_ns
         features = sample.features
         amplitudes = {k: v for k, v in features.items() if k.startswith("amplitude_")}
-        if not amplitudes:
-            raise ValueError("A captura precisa conter amplitudes CSI.")
+        if len(amplitudes) < 2:
+            raise ValueError("A captura precisa conter pelo menos duas amplitudes CSI.")
         norm = math.hypot(*amplitudes.values())
         if not math.isfinite(norm) or not norm or min(amplitudes.values()) < 0:
             self._reset()
@@ -45,8 +45,11 @@ class MotionDetector:
         channel = features.get("channel")
         if self.previous is not None:
             last_t, last_channel, last = self.previous
-            if (not 0 <= t - last_t <= 1_000_000_000
-                    or channel != last_channel or profile.keys() != last.keys()):
+            if (
+                not 0 <= t - last_t <= 1_000_000_000
+                or channel != last_channel
+                or profile.keys() != last.keys()
+            ):
                 self._reset()
 
         previous = self.previous

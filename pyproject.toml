@@ -22,6 +22,7 @@ dependencies = [
 [project.scripts]
 wifisense-gui = "wifisense.gui:main"
 wifisense-train = "wifisense.train:main"
+wifisense-motion = "wifisense.monitor:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]

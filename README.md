@@ -17,6 +17,45 @@ observações visuais e CSI recebido pela serial de um ESP32 clássico. A infer�
 de objetos ainda é visual; o modelo de Wi-Fi sensing precisa ser treinado com
 dados coletados.
 
+## Movimento por CSI sem câmera
+
+Após instalar o projeto com `python -m pip install -e .`, execute a demonstração
+sintética no terminal. No Windows PowerShell antigo, use
+`python examples/motion_demo.py | Set-Content -Encoding ascii demo.csv` para gerar o CSV.
+
+```bash
+python examples/motion_demo.py > demo.csv
+wifisense-motion --csv demo.csv --changes
+```
+
+A sequência esperada é `calibrando → estavel → movimento → estavel`.
+Para dados reais, escolha uma das fontes abaixo. Feche outros programas que
+estejam usando a porta antes de iniciar a leitura ao vivo.
+
+```bash
+wifisense-motion --port COM5 --baudrate 921600 --changes
+wifisense-motion --csv data/sessao/csi.csv --calibration 100 > leituras.jsonl
+```
+
+Mantenha o ambiente parado nas primeiras 101 amostras válidas. A primeira
+decisão vem na amostra 106. A saída JSON por linha contém o tempo em ns
+(relógio do ESP32 ao vivo ou timestamp original do CSV), estado, distância
+suavizada e limiar de entrada. Com `--changes`, só aparecem transições.
+Avisos vão para stderr. Após 5 s sem pacotes válidos a leitura serial termina
+com erro. O monitor ao vivo não grava o CSI bruto.
+
+O detector compara perfis de pelo menos duas amplitudes normalizados pela norma
+L2. O limiar é a mediana das distâncias em repouso mais o maior valor entre
+0,03 e seis desvios absolutos medianos. A decisão usa a mediana das últimas
+cinco diferenças e sai de movimento a 75% do limiar. Uma pausa acima de 1 s,
+mudança de canal ou de subportadoras reinicia a calibração. Um perfil zerado
+gera `sem_sinal`. Use uma captura com configuração e taxa estáveis.
+
+A calibração ambiental foi inspirada no [RuView](https://github.com/ruvnet/RuView).
+O algoritmo local é experimental. Interferência e mudanças de posição das antenas
+também alteram o sinal. Estabilidade não exclui uma pessoa parada. Para avaliar
+o desempenho, compare gravações rotuladas de repouso e movimento no mesmo local.
+
 ## Estrutura
 
 ```text
