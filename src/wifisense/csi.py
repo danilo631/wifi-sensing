@@ -14,7 +14,7 @@ class CsiSample:
     features: dict[str, float]
 
 
-def _iter_csi_samples(path: str | Path) -> Iterator[CsiSample]:
+def iter_csi_samples(path: str | Path) -> Iterator[CsiSample]:
     metadata_columns = {
         "timestamp_ns",
         "esp_timestamp_us",
@@ -108,7 +108,7 @@ class CsiTimeline:
 
     @classmethod
     def from_csv(cls, path: str | Path) -> "CsiTimeline":
-        return cls(list(_iter_csi_samples(path)))
+        return cls(list(iter_csi_samples(path)))
 
     def nearest(
         self,
@@ -148,7 +148,7 @@ def synchronize_observations(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     matched_count = 0
 
-    with closing(_iter_csi_samples(csi_path)) as samples:
+    with closing(iter_csi_samples(csi_path)) as samples:
         previous = None
         following = next(samples, None)
         if following is None:
