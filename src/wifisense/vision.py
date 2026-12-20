@@ -11,7 +11,6 @@ import numpy as np
 import torch
 from transformers import AutoImageProcessor, SegformerForSemanticSegmentation
 
-
 MODEL_ID = "nvidia/segformer-b0-finetuned-ade-512-512"
 POSE_MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
@@ -21,6 +20,10 @@ POSE_MODEL_SHA256 = "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690
 POSE_VISIBILITY_THRESHOLD = 0.5
 
 _POSE_CONNECTIONS = (
+    (0, 2),
+    (2, 7),
+    (0, 5),
+    (5, 8),
     (11, 12),
     (11, 13),
     (13, 15),
@@ -106,11 +109,13 @@ def _pose_model_path() -> Path:
     temporary_path = path.with_suffix(".task.tmp")
     digest = hashlib.sha256()
     try:
-        with urllib.request.urlopen(POSE_MODEL_URL, timeout=30) as response:
-            with temporary_path.open("wb") as model_file:
-                while chunk := response.read(64 * 1024):
-                    model_file.write(chunk)
-                    digest.update(chunk)
+        with (
+            urllib.request.urlopen(POSE_MODEL_URL, timeout=30) as response,
+            temporary_path.open("wb") as model_file,
+        ):
+            while chunk := response.read(64 * 1024):
+                model_file.write(chunk)
+                digest.update(chunk)
     except (OSError, urllib.error.URLError) as error:
         temporary_path.unlink(missing_ok=True)
         raise RuntimeError(
@@ -123,6 +128,59 @@ def _pose_model_path() -> Path:
 
     temporary_path.replace(path)
     return path
+
+
+class PoseCamera:
+    def __init__(self, pose_model_path=None):
+        options = mp.tasks.vision.PoseLandmarkerOptions(
+            base_options=mp.tasks.BaseOptions(
+                model_asset_path=str(pose_model_path or _pose_model_path())
+            ),
+            running_mode=mp.tasks.vision.RunningMode.VIDEO,
+            num_poses=3,
+            min_pose_detection_confidence=0.5,
+            min_pose_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
+        self.pose_landmarker = mp.tasks.vision.PoseLandmarker.create_from_options(
+            options
+        )
+        self._last_pose_timestamp_ms: int | None = None
+
+    def detect(
+        self, frame_rgb: np.ndarray, timestamp_ms: int | None
+    ) -> tuple[PoseSkeleton, ...]:
+        if timestamp_ms is None:
+            timestamp_ms = time.monotonic_ns() // 1_000_000
+        if (
+            self._last_pose_timestamp_ms is not None
+            and timestamp_ms <= self._last_pose_timestamp_ms
+        ):
+            timestamp_ms = self._last_pose_timestamp_ms + 1
+        self._last_pose_timestamp_ms = timestamp_ms
+        pose_result = self.pose_landmarker.detect_for_video(
+            mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb),
+            timestamp_ms,
+        )
+        skeletons = []
+        for pose in pose_result.pose_landmarks:
+            keypoints = tuple(
+                PoseKeypoint(
+                    index=index,
+                    x=min(1.0, max(0.0, float(landmark.x))),
+                    y=min(1.0, max(0.0, float(landmark.y))),
+                    visibility=float(landmark.visibility),
+                )
+                for index, landmark in enumerate(pose)
+                if float(landmark.visibility) >= POSE_VISIBILITY_THRESHOLD
+            )
+            if keypoints:
+                skeletons.append(PoseSkeleton(keypoints))
+
+        return tuple(skeletons)
+
+    def close(self):
+        self.pose_landmarker.close()
 
 
 class SceneSegmenter:
@@ -152,20 +210,7 @@ class SceneSegmenter:
         if not wall_ids:
             raise ValueError(f"O modelo {model_id!r} não contém a classe 'wall'.")
         self.wall_id = wall_ids[0]
-        options = mp.tasks.vision.PoseLandmarkerOptions(
-            base_options=mp.tasks.BaseOptions(
-                model_asset_path=str(pose_model_path or _pose_model_path())
-            ),
-            running_mode=mp.tasks.vision.RunningMode.VIDEO,
-            num_poses=3,
-            min_pose_detection_confidence=0.5,
-            min_pose_presence_confidence=0.5,
-            min_tracking_confidence=0.5,
-        )
-        self.pose_landmarker = mp.tasks.vision.PoseLandmarker.create_from_options(
-            options
-        )
-        self._last_pose_timestamp_ms: int | None = None
+        self.pose = PoseCamera(pose_model_path)
 
     def analyze(
         self,
@@ -228,32 +273,7 @@ class SceneSegmenter:
                     )
                 )
 
-        if timestamp_ms is None:
-            timestamp_ms = time.monotonic_ns() // 1_000_000
-        if (
-            self._last_pose_timestamp_ms is not None
-            and timestamp_ms <= self._last_pose_timestamp_ms
-        ):
-            raise ValueError("Os timestamps de pose devem ser estritamente crescentes.")
-        self._last_pose_timestamp_ms = timestamp_ms
-        pose_result = self.pose_landmarker.detect_for_video(
-            mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb),
-            timestamp_ms,
-        )
-        skeletons = []
-        for pose in pose_result.pose_landmarks:
-            keypoints = tuple(
-                PoseKeypoint(
-                    index=index,
-                    x=min(1.0, max(0.0, float(landmark.x))),
-                    y=min(1.0, max(0.0, float(landmark.y))),
-                    visibility=float(landmark.visibility),
-                )
-                for index, landmark in enumerate(pose)
-                if float(landmark.visibility) >= POSE_VISIBILITY_THRESHOLD
-            )
-            if keypoints:
-                skeletons.append(PoseSkeleton(keypoints))
+        skeletons = self.pose.detect(frame_rgb, timestamp_ms)
 
         return SceneAnalysis(
             wall_mask=wall_mask,
@@ -263,16 +283,12 @@ class SceneSegmenter:
         )
 
     def close(self) -> None:
-        self.pose_landmarker.close()
+        self.pose.close()
 
 
-def draw_analysis(frame_bgr: np.ndarray, analysis: SceneAnalysis) -> np.ndarray:
-    wall_layer = np.zeros_like(frame_bgr)
-    wall_layer[analysis.wall_mask > 0] = (220, 40, 180)
-    annotated = cv2.addWeighted(frame_bgr, 0.78, wall_layer, 0.22, 0)
+def draw_skeletons(annotated, skeletons, color):
     frame_height, frame_width = annotated.shape[:2]
-
-    for skeleton in analysis.skeletons:
+    for skeleton in skeletons:
         visible = {
             keypoint.index: keypoint
             for keypoint in skeleton.keypoints
@@ -291,12 +307,19 @@ def draw_analysis(frame_bgr: np.ndarray, analysis: SceneAnalysis) -> np.ndarray:
                     annotated,
                     coordinates[start],
                     coordinates[end],
-                    (0, 255, 0),
+                    color,
                     2,
                     cv2.LINE_AA,
                 )
         for coordinate in coordinates.values():
-            cv2.circle(annotated, coordinate, 3, (0, 255, 0), -1)
+            cv2.circle(annotated, coordinate, 3, color, -1)
+
+
+def draw_analysis(frame_bgr: np.ndarray, analysis: SceneAnalysis) -> np.ndarray:
+    wall_layer = np.zeros_like(frame_bgr)
+    wall_layer[analysis.wall_mask > 0] = (220, 40, 180)
+    annotated = cv2.addWeighted(frame_bgr, 0.78, wall_layer, 0.22, 0)
+    draw_skeletons(annotated, analysis.skeletons, (0, 255, 0))
 
     for point in analysis.points:
         is_person = point.label == "person"
@@ -333,7 +356,7 @@ def draw_analysis(frame_bgr: np.ndarray, analysis: SceneAnalysis) -> np.ndarray:
 def draw_status(frame_bgr: np.ndarray, text: str) -> np.ndarray:
     annotated = frame_bgr.copy()
     height, width = annotated.shape[:2]
-    top = max(0, height - 32)
+    top = max(0, height - min(32, height // 3))
     cv2.rectangle(annotated, (0, top), (width, height), (0, 0, 0), -1)
     cv2.putText(
         annotated,

@@ -9,6 +9,9 @@ from pathlib import Path
 import serial
 from serial import SerialException
 
+from .csi import CsiSample
+from .motion import MotionDetector
+
 
 class SerialCsiLogger:
     def __init__(self, port: str, output_path: str | Path, baudrate: int = 921600):
@@ -21,8 +24,11 @@ class SerialCsiLogger:
         self.last_invalid_error: str | None = None
         self.error: Exception | None = None
         self._stop = threading.Event()
+        self._motion = MotionDetector()
         self._samples_lock = threading.Lock()
-        self._recent_samples: deque[tuple[int, dict[str, float]]] = deque(maxlen=256)
+        self._recent_samples: deque[tuple[int, dict[str, float], str]] = deque(
+            maxlen=256
+        )
         self._esp_clock_offset_ns: int | None = None
         self._last_esp_timestamp_us: int | None = None
         self._thread: threading.Thread | None = None
@@ -52,7 +58,9 @@ class SerialCsiLogger:
             self._serial.close()
             self._serial = None
         if self.error is not None:
-            raise RuntimeError(f"Falha ao ler CSI da porta {self.port_name}.") from self.error
+            raise RuntimeError(
+                f"Falha ao ler CSI da porta {self.port_name}."
+            ) from self.error
 
     def nearest_sample(
         self,
@@ -65,7 +73,7 @@ class SerialCsiLogger:
             samples = tuple(self._recent_samples)
         if not samples:
             return None
-        sample_timestamp_ns, features = min(
+        sample_timestamp_ns, features, _ = min(
             samples,
             key=lambda sample: abs(sample[0] - timestamp_ns),
         )
@@ -75,8 +83,27 @@ class SerialCsiLogger:
         return features, delta_ns
 
     def _remember_sample(self, timestamp_ns: int, features: dict[str, float]) -> None:
+        state = "sem_sinal"
+        if "amplitude_1" in features:
+            state = self._motion.update(CsiSample(timestamp_ns, features)).state
         with self._samples_lock:
-            self._recent_samples.append((timestamp_ns, features))
+            self._recent_samples.append((timestamp_ns, features, state))
+
+    def recent_window(self, timestamp_ns, tolerance_ns, size):
+        """Only packets already captured at frame time can supervise a pose."""
+        with self._samples_lock:
+            window = []
+            for t, features, state in reversed(self._recent_samples):
+                if t > timestamp_ns:
+                    continue
+                if not window and timestamp_ns - t > tolerance_ns:
+                    return [], None
+                if not window:
+                    motion = state
+                window.append((t, features))
+                if len(window) == size:
+                    break
+        return (window[::-1], motion) if window else ([], None)
 
     def _map_esp_timestamp(self, esp_timestamp_us: int, host_received_ns: int) -> int:
         if (
@@ -84,6 +111,9 @@ class SerialCsiLogger:
             and esp_timestamp_us < self._last_esp_timestamp_us
         ):
             self._esp_clock_offset_ns = None
+            self._motion = MotionDetector()
+            with self._samples_lock:
+                self._recent_samples.clear()
         if self._esp_clock_offset_ns is None:
             self._esp_clock_offset_ns = host_received_ns - esp_timestamp_us * 1_000
         self._last_esp_timestamp_us = esp_timestamp_us
@@ -135,9 +165,7 @@ class SerialCsiLogger:
                         continue
                     if sample is None:
                         self.invalid_count += 1
-                        self.last_invalid_error = (
-                            "CSI sem subportadoras válidas após remover prefixo inválido."
-                        )
+                        self.last_invalid_error = "CSI sem subportadoras válidas após remover prefixo inválido."
                         continue
                     amplitude_values = json.loads(sample["amplitude_json"])
                     features = {
@@ -192,7 +220,9 @@ class SerialCsiLogger:
                 channel = int(channel_field)
                 noise_floor = int(noise_floor_field)
             except ValueError as error:
-                raise ValueError("Campo numérico inválido no pacote CSI serial.") from error
+                raise ValueError(
+                    "Campo numérico inválido no pacote CSI serial."
+                ) from error
             csi_values = fields[7:]
         else:
             raise ValueError("Pacote CSI serial malformado.")
