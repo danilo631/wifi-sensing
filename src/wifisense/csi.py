@@ -2,10 +2,12 @@ import bisect
 import csv
 import json
 import math
+from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Iterator
+
+from .esp import ESP_COLUMNS, CaptureClock, esp_packet
 
 
 @dataclass(frozen=True)
@@ -29,11 +31,18 @@ def iter_csi_samples(path: str | Path) -> Iterator[CsiSample]:
     previous_timestamp_ns = None
     with Path(path).open("r", newline="", encoding="utf-8-sig") as file:
         reader = csv.DictReader(file)
-        if not reader.fieldnames or "timestamp_ns" not in reader.fieldnames:
+        esp = ESP_COLUMNS.issubset(reader.fieldnames or ())
+        clock = CaptureClock()
+        if not esp and "timestamp_ns" not in (reader.fieldnames or ()):
             raise ValueError("O CSV CSI precisa ter a coluna timestamp_ns.")
 
         for row_number, row in enumerate(reader, start=2):
             try:
+                if esp:
+                    row = esp_packet(row)
+                    row["timestamp_ns"] = clock.timestamp(
+                        row["esp_timestamp_us"], radio=True
+                    )
                 timestamp_ns = int(row["timestamp_ns"])
                 if row.get("amplitude_json"):
                     raw_values = json.loads(row["amplitude_json"])
@@ -44,7 +53,9 @@ def iter_csi_samples(path: str | Path) -> Iterator[CsiSample]:
                         discarded_prefix = 4 if row["first_word_invalid"] == "1" else 0
                         raw_values = raw_values[discarded_prefix:]
                         if len(raw_values) % 2:
-                            raise ValueError("O CSI precisa conter pares I/Q completos.")
+                            raise ValueError(
+                                "O CSI precisa conter pares I/Q completos."
+                            )
                         raw_values = [
                             math.hypot(raw_values[index], raw_values[index + 1])
                             for index in range(0, len(raw_values), 2)
@@ -63,10 +74,10 @@ def iter_csi_samples(path: str | Path) -> Iterator[CsiSample]:
                         f"{prefix}_{index}": float(value)
                         for index, value in enumerate(raw_values)
                     }
-                    if row.get("rssi", ""):
+                    if row.get("rssi") not in (None, ""):
                         features["rssi"] = float(row["rssi"])
                     for metadata in ("channel", "noise_floor"):
-                        if row.get(metadata, ""):
+                        if row.get(metadata) not in (None, ""):
                             features[metadata] = float(row[metadata])
                 else:
                     features = {
@@ -144,7 +155,9 @@ def synchronize_observations(
     output_path = Path(output_path)
     resolved_output = output_path.resolve()
     if resolved_output in (observations_path.resolve(), csi_path.resolve()):
-        raise ValueError("O arquivo de saída não pode sobrescrever um arquivo de entrada.")
+        raise ValueError(
+            "O arquivo de saída não pode sobrescrever um arquivo de entrada."
+        )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     matched_count = 0
 
@@ -154,9 +167,7 @@ def synchronize_observations(
         if following is None:
             raise ValueError("O CSV CSI não contém amostras.")
 
-        with observations_path.open(
-            "r", newline="", encoding="utf-8-sig"
-        ) as source:
+        with observations_path.open("r", newline="", encoding="utf-8-sig") as source:
             reader = csv.DictReader(source)
             if not reader.fieldnames or "timestamp_ns" not in reader.fieldnames:
                 raise ValueError("O CSV de observações precisa ter timestamp_ns.")
@@ -185,7 +196,9 @@ def synchronize_observations(
                         )
                     previous_observation_ns = timestamp_ns
 
-                    while following is not None and following.timestamp_ns < timestamp_ns:
+                    while (
+                        following is not None and following.timestamp_ns < timestamp_ns
+                    ):
                         previous = following
                         following = next(samples, None)
                     candidates = [

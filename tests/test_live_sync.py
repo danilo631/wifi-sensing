@@ -169,8 +169,8 @@ def test_pipeline_records_camera_points_and_live_csi_sync(tmp_path, monkeypatch)
         last_invalid_error = None
         error = None
 
-        def __init__(self, port, output_path):
-            return None
+        def __init__(self, port, output_path, baudrate):
+            assert baudrate == 921600
 
         def start(self):
             return None

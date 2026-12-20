@@ -10,6 +10,7 @@ import serial
 from serial import SerialException
 
 from .csi import CsiSample
+from .esp import esp_line
 from .motion import MotionDetector
 
 
@@ -134,15 +135,24 @@ class SerialCsiLogger:
                     break
         return (window[::-1], motion) if window else ([], None)
 
-    def _map_esp_timestamp(self, esp_timestamp_us: int, host_received_ns: int) -> int:
+    def _map_esp_timestamp(
+        self, esp_timestamp_us: int, host_received_ns: int, *, radio=False
+    ) -> int:
         if (
             self._last_esp_timestamp_us is not None
             and esp_timestamp_us < self._last_esp_timestamp_us
         ):
-            self._esp_clock_offset_ns = None
-            self._motion = MotionDetector()
-            with self._samples_lock:
-                self._recent_samples.clear()
+            if (
+                radio
+                and self._last_esp_timestamp_us - esp_timestamp_us
+                > (1 << 32) - 10_000_000
+            ):
+                self._esp_clock_offset_ns += (1 << 32) * 1000
+            else:
+                self._esp_clock_offset_ns = None
+                self._motion = MotionDetector()
+                with self._samples_lock:
+                    self._recent_samples.clear()
         if self._esp_clock_offset_ns is None:
             self._esp_clock_offset_ns = host_received_ns - esp_timestamp_us * 1_000
         self._last_esp_timestamp_us = esp_timestamp_us
@@ -185,7 +195,7 @@ class SerialCsiLogger:
                         else:
                             self.dropped_count += count
                         continue
-                    if not text.startswith(("CSI,", "CSI2,")):
+                    if not text.startswith(("CSI,", "CSI2,", "CSI_DATA,")):
                         continue
                     try:
                         sample = self._parse_line(text)
@@ -212,6 +222,7 @@ class SerialCsiLogger:
                     sample_timestamp_ns = self._map_esp_timestamp(
                         esp_timestamp_us,
                         host_received_ns,
+                        radio=text.startswith("CSI_DATA,"),
                     )
                     sample["timestamp_ns"] = sample_timestamp_ns
                     self._remember_sample(sample_timestamp_ns, features)
@@ -227,6 +238,8 @@ class SerialCsiLogger:
 
     @staticmethod
     def _parse_line(line: str) -> dict[str, object] | None:
+        if line.startswith("CSI_DATA,"):
+            return esp_line(line)
         fields = line.split(",")
         if fields[0] == "CSI":
             if len(fields) < 6:

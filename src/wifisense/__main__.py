@@ -26,6 +26,9 @@ def main() -> None:
     parser.add_argument(
         "--serial-port", help="Porta COM conectada ao ESP32, ex.: COM4."
     )
+    parser.add_argument(
+        "--baudrate", type=int, default=921600, help="Velocidade da serial do ESP32"
+    )
     parser.add_argument("--sync-tolerance-ms", type=float, default=100)
     parser.add_argument(
         "--no-display",
@@ -68,6 +71,7 @@ def main() -> None:
             output_fps=args.output_fps,
             show_window=not args.no_display,
             serial_port=args.serial_port,
+            baudrate=args.baudrate,
             sync_tolerance_ms=args.sync_tolerance_ms,
         )
     except (ValueError, RuntimeError, OSError) as error:

@@ -58,6 +58,7 @@ def run_camera(
     pose_session: str = "",
     pose_model: str | Path | None = None,
     low_latency: bool = False,
+    baudrate: int = 921600,
     on_timing: Callable[[FrameTiming], None] | None = None,
 ) -> Path:
     source = camera_source(camera_url)
@@ -126,6 +127,7 @@ def run_camera(
             csi_logger = SerialCsiLogger(
                 serial_port,
                 output_dir / "csi.csv",
+                baudrate=baudrate,
             )
             csi_logger.start()
             stack.callback(csi_logger.stop)

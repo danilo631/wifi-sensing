@@ -27,6 +27,7 @@ class SensingApp:
         self._timing: FrameTiming | None = None
         self.pose_mode = tk.StringVar(value="Normal")
         self.serial_port = tk.StringVar()
+        self.baudrate = tk.StringVar(value="921600")
         self.session_label = tk.StringVar(value="ambiente-1")
         self.status = tk.StringVar(
             value="Pronto. Use índice USB, URL de câmera IP ou arquivo. Porta serial opcional."
@@ -79,6 +80,13 @@ class SensingApp:
         ttk.Button(
             container, text="Atualizar portas", command=self._refresh_ports
         ).grid(row=2, column=2, sticky="w", padx=8)
+        ttk.Combobox(
+            container,
+            textvariable=self.baudrate,
+            values=("115200", "230400", "460800", "921600"),
+            state="readonly",
+            width=10,
+        ).grid(row=2, column=3, sticky="w")
         ttk.Label(container, text="Sessão").grid(row=3, column=0, sticky="w")
         ttk.Entry(container, textvariable=self.session_label, width=28).grid(
             row=3, column=1, sticky="w"
@@ -190,6 +198,7 @@ class SensingApp:
         mode = self.pose_mode.get()
         settings = {
             "reference_camera": reference,
+            "baudrate": int(self.baudrate.get()),
             "projection_box": (self.box.get().strip() or None)
             if reference or mode == "Projetar via CSI"
             else None,
