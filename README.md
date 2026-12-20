@@ -46,6 +46,23 @@ O modo padrão analisa a cena a cada quadro. A prévia mostra a latência
 e quantos quadros foram pulados. Veja [como comparar sessões e usar a API
 assíncrona](docs/latency.md).
 
+## Vários ESP32 e análise de oscilações
+
+Use `wifisense-zones` para acompanhar movimento em vários enlaces simultâneos.
+O monitor aceita também o formato `CSI_DATA` do ESP-CSI da Espressif.
+A opção `--rhythm` procura oscilações lentas durante períodos estáveis e
+inclui o gráfico no relatório offline.
+
+```bash
+wifisense-zones --port sala=COM4 --port cozinha=COM5 --seconds 60 --output-dir runs/casa
+wifisense-motion --csv runs/casa/csi-sala.csv --rhythm --report sala.html
+```
+
+Cada zona representa um enlace de rádio. A frequência do sinal não confirma
+respiração, presença ou localização. Veja o [guia de sensores, replay e
+análise de oscilações](docs/signals.md) para testar sem hardware e consultar
+os formatos suportados.
+
 ## Movimento por CSI sem câmera
 
 Após instalar o projeto com `python -m pip install -e .`, execute a demonstração

@@ -23,6 +23,7 @@ dependencies = [
 wifisense-gui = "wifisense.gui:main"
 wifisense-train = "wifisense.train:main"
 wifisense-motion = "wifisense.monitor:main"
+wifisense-zones = "wifisense.zones:main"
 wifisense-pose = "wifisense.pose:main"
 
 [project.optional-dependencies]

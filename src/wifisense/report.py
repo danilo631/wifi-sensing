@@ -11,7 +11,7 @@ class Session:
         self.stride = 1
         self.rows = []
 
-    def add(self, sample, reading):
+    def add(self, sample, reading, rhythm=None):
         t = sample.timestamp_ns
         if self.first is None:
             self.first = t
@@ -35,21 +35,29 @@ class Session:
                 reading.score,
                 reading.threshold,
                 [round(v, 3) for v in values[:128]],
+                [
+                    rhythm.state,
+                    rhythm.cycles_per_min,
+                    rhythm.concentration,
+                    rhythm.carriers,
+                ]
+                if rhythm
+                else None,
             ]
         )
 
     def write(self, path):
         seconds = (self.last - self.first) / 1e9
-        data = dict(
-            count=self.count,
-            events=self.events,
-            gaps=self.gaps,
-            invalid=self.invalid,
-            seconds=round(seconds, 3),
-            hz=round((self.count - 1) / seconds, 2) if seconds else None,
-            stride=self.stride,
-            rows=self.rows,
-        )
+        data = {
+            "count": self.count,
+            "events": self.events,
+            "gaps": self.gaps,
+            "invalid": self.invalid,
+            "seconds": round(seconds, 3),
+            "hz": round((self.count - 1) / seconds, 2) if seconds else None,
+            "stride": self.stride,
+            "rows": self.rows,
+        }
         template = Path(__file__).with_name("session.html").read_text(encoding="utf-8")
         with open(path, "x", encoding="utf-8") as output:
             output.write(

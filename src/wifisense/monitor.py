@@ -11,14 +11,14 @@ from dataclasses import asdict
 import serial
 
 from .csi import CsiSample, iter_csi_samples
+from .esp import CaptureClock
 from .motion import MotionDetector
 from .serial_csi import SerialCsiLogger, serial_lines
 
 
 def live_samples(port, baudrate, recording=None):
     writer = None
-    offset = 0
-    previous = None
+    clock = CaptureClock()
     with serial.Serial(port, baudrate=baudrate, timeout=0.5) as connection:
         last_packet = time.monotonic()
         lines = serial_lines(connection)
@@ -28,7 +28,7 @@ def live_samples(port, baudrate, recording=None):
             line = next(lines).decode("ascii", errors="replace").strip()
             if line.startswith("CSI_DROP,"):
                 print(line, file=sys.stderr)
-            if not line.startswith(("CSI,", "CSI2,")):
+            if not line.startswith(("CSI,", "CSI2,", "CSI_DATA,")):
                 continue
             try:
                 row = SerialCsiLogger._parse_line(line)
@@ -42,12 +42,9 @@ def live_samples(port, baudrate, recording=None):
             features = {f"amplitude_{i}": v for i, v in enumerate(amplitudes)}
             if row["channel"] is not None:
                 features["channel"] = row["channel"]
-            timestamp = row["esp_timestamp_us"] * 1000 + offset
-            # Separate ESP restarts by a gap so CSV replay also recalibrates.
-            if previous is not None and timestamp < previous:
-                offset += previous + 1_000_000_001 - timestamp
-                timestamp = previous + 1_000_000_001
-            previous = timestamp
+            timestamp = clock.timestamp(
+                row["esp_timestamp_us"], radio=line.startswith("CSI_DATA,")
+            )
             if recording is not None:
                 if writer is None:
                     writer = csv.DictWriter(recording, fieldnames=list(row))
@@ -68,6 +65,11 @@ def main(argv=None):
     parser.add_argument("--changes", action="store_true", help="Só mudanças de estado")
     parser.add_argument("--record", help="Gravar CSI serial em novo CSV")
     parser.add_argument("--report", help="Criar painel HTML local ao encerrar")
+    parser.add_argument(
+        "--rhythm",
+        action="store_true",
+        help="Procurar oscilações de 6 a 30 ciclos/min no sinal estável",
+    )
     args = parser.parse_args(argv)
     if args.record and not args.port:
         parser.error("--record requer --port")
@@ -85,6 +87,11 @@ def main(argv=None):
 def run(args, recording):
     from .report import Session
 
+    rhythm = None
+    if args.rhythm:
+        from .rhythm import RhythmDetector
+
+        rhythm = RhythmDetector()
     detector = MotionDetector(args.calibration)
     session = Session() if args.report else None
     samples = (
@@ -98,11 +105,20 @@ def run(args, recording):
         with closing(samples):
             for sample in samples:
                 reading = detector.update(sample)
+                pattern = rhythm.update(sample, reading) if rhythm else None
                 if session is not None:
-                    session.add(sample, reading)
-                if not args.changes or state != reading.state:
-                    print(json.dumps(asdict(reading)), flush=True)
-                state = reading.state
+                    session.add(sample, reading, pattern)
+                key = (
+                    (reading.state, pattern.state, pattern.cycles_per_min)
+                    if pattern
+                    else reading.state
+                )
+                if not args.changes or state != key:
+                    output = asdict(reading)
+                    if pattern:
+                        output["rhythm"] = asdict(pattern)
+                    print(json.dumps(output), flush=True)
+                state = key
                 ready |= reading.score is not None
     except KeyboardInterrupt:
         pass

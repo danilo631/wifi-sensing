@@ -26,6 +26,11 @@ span{color:#ffbd70}strong{color:#57e6c2}footer{margin:18px 0}
 <canvas width="1500" height="240" aria-label="Variação e limiar por amostra"></canvas>
 Amplitude por subportadora · <strong>mais claro indica maior amplitude</strong>
 <canvas width="1500" height="240" aria-label="Mapa de amplitudes por amostra"></canvas>
+<div id="rhythm" hidden>
+<strong>Oscilação lenta do CSI</strong> · <span id="reading"></span>
+<canvas width="1500" height="180" aria-label="Frequência periódica do sinal entre 6 e 30 ciclos por minuto"></canvas>
+<small>Escala de 6 a 30 ciclos/min. Lacunas indicam ausência de estimativa. Este padrão do rádio não confirma respiração ou presença.</small>
+</div>
 <input type="range" min="0" value="0" aria-label="Amostra da sessão">
 <button>Reproduzir</button><output></output>
 </section>
@@ -47,6 +52,9 @@ select('footer').textContent='Eixo horizontal por amostra · 1 de cada '+data.st
   ' exibida · até 128 subportadoras em ordem de captura. Os totais incluem todas as amostras. Movimento experimental não confirma presença.';
 const slider=select('input'), button=select('button');
 slider.max=n-1;
+const rhythm=select('#rhythm');
+rhythm.hidden=!rows[0][5];
+if(rhythm.hidden)rhythm.remove();
 const charts=[...document.querySelectorAll('canvas')];
 const peak=Math.max(.001,...rows.map(r=>Math.max(r[2],r[3])));
 const amplitude=Math.max(1,...rows.map(r=>Math.max(...r[4])));
@@ -66,6 +74,12 @@ const layers=charts.map((canvas,index)=>{
       });
       ctx.stroke();
     }
+  }else if(index===2){
+    ctx.fillStyle='#ffbd70';
+    rows.forEach((r,i)=>{
+      const rate=r[5][1];
+      if(rate!==null)ctx.fillRect(i*w,6+(30-rate)/24*(h-18),Math.ceil(w),7);
+    });
   }else{
     rows.forEach((r,i)=>r[4].forEach((v,j)=>{
       const f=Math.max(0,v/amplitude), step=h/r[4].length;
@@ -81,6 +95,11 @@ function show(){
   const fmt=x=>x===null?'—':x.toFixed(4);
   select('output').textContent=time.toFixed(3)+' s · '+state.replace('_',' ')+
     ' · variação '+fmt(score)+' · limiar '+fmt(threshold);
+  if(rows[i][5]){
+    const [status,rate,strength,count]=rows[i][5];
+    select('#reading').textContent=rate===null ? status.replaceAll('_',' ') :
+      rate+' ciclos/min · '+count+' subportadoras · concentração '+Math.round(100*strength)+'%';
+  }
   charts.forEach((canvas,j)=>{
     const ctx=canvas.getContext('2d');
     ctx.clearRect(0,0,canvas.width,canvas.height);
