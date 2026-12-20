@@ -1,4 +1,3 @@
-import base64
 import queue
 import threading
 import tkinter as tk
@@ -8,7 +7,7 @@ from tkinter import filedialog, messagebox, ttk
 import cv2
 from serial.tools import list_ports
 
-from wifisense.pipeline import run_camera
+from wifisense.pipeline import FrameTiming, run_camera
 from wifisense.pose import DEFAULT_MODEL, ROLES, train_pose
 from wifisense.train import CsiPrediction, train_csi_model
 
@@ -24,6 +23,8 @@ class SensingApp:
         self.reference = tk.StringVar()
         self.box = tk.StringVar(value="0.15,0.15,0.85,0.9")
         self.mirror = tk.BooleanVar()
+        self.low_latency = tk.BooleanVar()
+        self._timing: FrameTiming | None = None
         self.pose_mode = tk.StringVar(value="Normal")
         self.serial_port = tk.StringVar()
         self.session_label = tk.StringVar(value="ambiente-1")
@@ -46,7 +47,7 @@ class SensingApp:
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._close)
-        self.root.after(100, self._poll_queues)
+        self.root.after(16, self._poll_queues)
 
     def _build_ui(self) -> None:
         container = ttk.Frame(self.root, padding=12)
@@ -98,6 +99,10 @@ class SensingApp:
         ttk.Checkbutton(container, text="Espelhar projeção", variable=self.mirror).grid(
             row=4, column=2, sticky="w"
         )
+
+        ttk.Checkbutton(
+            container, text="Baixa latência", variable=self.low_latency
+        ).grid(row=4, column=3, sticky="w")
 
         controls = ttk.Frame(container)
         controls.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(8, 4))
@@ -189,6 +194,8 @@ class SensingApp:
             if reference or mode == "Projetar via CSI"
             else None,
             "mirror": self.mirror.get(),
+            "low_latency": self.low_latency.get(),
+            "on_timing": self._on_timing,
             "pose_session": mode if mode in ROLES else "",
             "pose_model": DEFAULT_MODEL if mode == "Projetar via CSI" else None,
         }
@@ -235,6 +242,9 @@ class SensingApp:
         except Exception as error:  # noqa: BLE001 - forward worker errors to the UI
             self._events.put(("capture_error", str(error)))
 
+    def _on_timing(self, timing: FrameTiming):
+        self._timing = timing
+
     def _on_frame(
         self,
         frame,
@@ -243,7 +253,14 @@ class SensingApp:
         csi_delta_ms: float | None,
         prediction: CsiPrediction | None,
     ) -> None:
-        item = (frame.copy(), frame_index + 1, csi_count, csi_delta_ms, prediction)
+        item = (
+            frame,
+            frame_index + 1,
+            csi_count,
+            csi_delta_ms,
+            prediction,
+            self._timing,
+        )
         try:
             self._frames.put_nowait(item)
         except queue.Full:
@@ -260,7 +277,7 @@ class SensingApp:
             self.status.set("Parando captura e finalizando arquivos...")
 
     def _show_frame(self, item) -> None:
-        frame, frame_count, csi_count, csi_delta_ms, prediction = item
+        frame, frame_count, csi_count, csi_delta_ms, prediction, timing = item
         height, width = frame.shape[:2]
         scale = min(960 / width, 480 / height, 1.0)
         if scale < 1:
@@ -269,14 +286,19 @@ class SensingApp:
                 (round(width * scale), round(height * scale)),
                 interpolation=cv2.INTER_AREA,
             )
-        success, encoded = cv2.imencode(".png", frame)
-        if not success:
-            self.status.set("Erro ao codificar a prévia da câmera.")
-            return
-        image_data = base64.b64encode(encoded.tobytes()).decode("ascii")
-        self._photo = tk.PhotoImage(data=image_data)
+        # Tk accepts binary PPM directly. Avoid PNG compression and base64 on the UI thread.
+        height, width = frame.shape[:2]
+        header = f"P6\n{width} {height}\n255\n".encode("ascii")
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        self._photo = tk.PhotoImage(data=header + rgb.tobytes(), format="PPM")
         self.preview.configure(image=self._photo, text="")
-        self.capture_stats.set(f"Quadros: {frame_count} | CSI: {csi_count}")
+        stats = f"Quadros: {frame_count} | CSI: {csi_count}"
+        if timing:
+            if timing.latency_ms is None:
+                stats += f" | Análise: {timing.processing_ms:.0f} ms"
+            else:
+                stats += f" | Latência: {timing.latency_ms:.0f} ms | Pulados: {timing.skipped_frames}"
+        self.capture_stats.set(stats)
         if self.status.get() == "Carregando modelo visual e conectando aos sensores...":
             self.status.set(
                 "Captura em andamento. Use Parar para finalizar os arquivos."
@@ -335,8 +357,7 @@ class SensingApp:
 
     def _poll_queues(self) -> None:
         try:
-            while True:
-                self._show_frame(self._frames.get_nowait())
+            self._show_frame(self._frames.get_nowait())
         except queue.Empty:
             pass
 
@@ -384,7 +405,7 @@ class SensingApp:
         ):
             self.root.destroy()
             return
-        self.root.after(100, self._poll_queues)
+        self.root.after(16, self._poll_queues)
 
     def _capture_finished(self, message: str) -> None:
         self.status.set(message)

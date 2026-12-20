@@ -32,6 +32,20 @@ Consulte o [guia de câmeras, treino e projeção](docs/pose.md) para configurar
 a área da parede, gravar as quatro modalidades de treino e validação,
 interpretar as métricas e projetar pelo CSI sem a segunda câmera.
 
+## Reduzir o atraso da câmera
+
+Marque **Baixa latência** na interface ou execute:
+
+```bash
+python -m wifisense --camera 0 --serial-port COM4 --low-latency
+```
+
+A pose e o CSI acompanham os quadros processados enquanto a segmentação
+de paredes e objetos roda em segundo plano, até cinco vezes por segundo.
+O modo padrão analisa a cena a cada quadro. A prévia mostra a latência
+e quantos quadros foram pulados. Veja [como comparar sessões e usar a API
+assíncrona](docs/latency.md).
+
 ## Movimento por CSI sem câmera
 
 Após instalar o projeto com `python -m pip install -e .`, execute a demonstração

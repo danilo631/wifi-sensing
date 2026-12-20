@@ -41,6 +41,13 @@ CSI.
     pose. O desenho usa um retângulo manual ou a maior máscara de parede.
     A origem e os pontos projetados ficam em colunas próprias.
 
+## Desempenho
+
+O modo padrão executa as poses e a segmentação em paralelo. A opção de baixa
+latência desacopla a segmentação da prévia ao vivo. A gravação ordenada em
+segundo plano aguarda os rótulos do quadro correto antes de salvar o CSV.
+Veja [captura assíncrona e latência](latency.md).
+
 ## Limites
 
 Os pontos e esqueletos são coordenadas 2D. A pose visual exige linha de

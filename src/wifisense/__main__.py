@@ -47,11 +47,17 @@ def main() -> None:
     parser.add_argument(
         "--pose-model", help="Modelo local de pose CSI aprovado na validação"
     )
+    parser.add_argument(
+        "--low-latency",
+        action="store_true",
+        help="Ao vivo, segmenta em segundo plano a 224x224, até 5 vezes/s",
+    )
     args = parser.parse_args()
 
     try:
         output_dir = run_camera(
             camera_url=args.camera_url,
+            low_latency=args.low_latency,
             reference_camera=args.reference_camera,
             projection_box=args.wall_box,
             pose_session=args.pose_session or "",
