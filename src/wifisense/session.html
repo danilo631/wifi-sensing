@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sessão CSI · WiFi Sensing</title>
+<style>
+*{box-sizing:border-box}
+body{margin:4vw auto;padding:0 5%;max-width:1200px;background:#0a1422;color:#eef5ff;font:16px system-ui}
+header,footer{color:#85b4cf;font:14px monospace;line-height:1.6}
+h1{font-size:clamp(27px,5vw,46px);letter-spacing:-.04em;margin:10px 0 24px}
+section,article{background:#112239;border:1px solid #29405b;padding:20px;border-radius:14px}
+aside{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:10px;margin-bottom:18px}
+article{font-size:14px;color:#b8cbe1}
+b{display:block;font-size:24px;color:white;margin-top:5px}
+canvas,input{width:100%;display:block;accent-color:#57e6c2;cursor:pointer}
+canvas{height:160px;background:#081421;margin:12px 0 22px}
+button{background:#57e6c2;border:none;border-radius:8px;padding:10px 16px;font-weight:bold;cursor:pointer}
+output{display:inline-block;margin:10px;color:#d8ebff;font:15px monospace}
+span{color:#ffbd70}strong{color:#57e6c2}footer{margin:18px 0}
+</style>
+<header>WIFI SENSING &nbsp; / &nbsp; ANÁLISE LOCAL</header>
+<h1>Sessão de movimento</h1>
+<aside></aside>
+<section>
+<strong>Variação do CSI</strong> &nbsp; / &nbsp; <span>Limiar de entrada</span>
+<canvas width="1500" height="240" aria-label="Variação e limiar por amostra"></canvas>
+Amplitude por subportadora · <strong>mais claro indica maior amplitude</strong>
+<canvas width="1500" height="240" aria-label="Mapa de amplitudes por amostra"></canvas>
+<input type="range" min="0" value="0" aria-label="Amostra da sessão">
+<button>Reproduzir</button><output></output>
+</section>
+<footer></footer>
+<script>
+const data=__SESSION__;
+const {rows}=data, n=rows.length;
+const select=s=>document.querySelector(s);
+for(const [name,value] of Object.entries({
+  Amostras:data.count, Duração:data.seconds+' s', 'Taxa média':(data.hz??'—')+' Hz',
+  Episódios:data.events, 'Pausas > 1 s':data.gaps, 'Sem sinal':data.invalid
+})){
+  const card=document.createElement('article');
+  card.textContent=name;
+  card.appendChild(document.createElement('b')).textContent=value;
+  select('aside').append(card);
+}
+select('footer').textContent='Eixo horizontal por amostra · 1 de cada '+data.stride+
+  ' exibida · até 128 subportadoras em ordem de captura. Os totais incluem todas as amostras. Movimento experimental não confirma presença.';
+const slider=select('input'), button=select('button');
+slider.max=n-1;
+const charts=[...document.querySelectorAll('canvas')];
+const peak=Math.max(.001,...rows.map(r=>Math.max(r[2],r[3])));
+const amplitude=Math.max(1,...rows.map(r=>Math.max(...r[4])));
+const layers=charts.map((canvas,index)=>{
+  const layer=canvas.cloneNode(), ctx=layer.getContext('2d');
+  const w=layer.width/n, h=layer.height;
+  if(index===0){
+    for(const field of [2,3]){
+      ctx.beginPath();
+      ctx.lineWidth=3;
+      ctx.strokeStyle=field===2?'#57e6c2':'#ffbd70';
+      rows.forEach((r,i)=>{
+        if(r[field]===null)return;
+        const point=[(i+.5)*w,h-6-r[field]/peak*(h-12)];
+        if(!i||rows[i-1][field]===null)ctx.moveTo(...point);
+        else ctx.lineTo(...point);
+      });
+      ctx.stroke();
+    }
+  }else{
+    rows.forEach((r,i)=>r[4].forEach((v,j)=>{
+      const f=Math.max(0,v/amplitude), step=h/r[4].length;
+      ctx.fillStyle='rgb('+(15+75*f)+','+(34+200*f)+','+(67+133*f)+')';
+      ctx.fillRect(i*w,j*step,Math.ceil(w),Math.ceil(step));
+    }));
+  }
+  canvas.onclick=e=>{slider.value=Math.floor(e.offsetX/canvas.clientWidth*n);show()};
+  return layer;
+});
+function show(){
+  const i=Number(slider.value), [time,state,score,threshold]=rows[i];
+  const fmt=x=>x===null?'—':x.toFixed(4);
+  select('output').textContent=time.toFixed(3)+' s · '+state.replace('_',' ')+
+    ' · variação '+fmt(score)+' · limiar '+fmt(threshold);
+  charts.forEach((canvas,j)=>{
+    const ctx=canvas.getContext('2d');
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    ctx.drawImage(layers[j],0,0);
+    ctx.fillStyle='white';
+    ctx.fillRect((i+.5)*canvas.width/n,0,2,canvas.height);
+  });
+}
+let timer;
+button.onclick=()=>{
+  if(timer){clearInterval(timer);timer=null;button.textContent='Reproduzir';return}
+  if(+slider.value===n-1)slider.value=0;
+  button.textContent='Pausar';
+  timer=setInterval(()=>{
+    slider.value=Number(slider.value)+1;
+    show();
+    if(+slider.value===n-1)button.click();
+  },50);
+};
+slider.oninput=show;
+show();
+</script>
+</html>

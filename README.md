@@ -42,7 +42,7 @@ decisão vem na amostra 106. A saída JSON por linha contém o tempo em ns
 (relógio do ESP32 ao vivo ou timestamp original do CSV), estado, distância
 suavizada e limiar de entrada. Com `--changes`, só aparecem transições.
 Avisos vão para stderr. Após 5 s sem pacotes válidos a leitura serial termina
-com erro. O monitor ao vivo não grava o CSI bruto.
+com erro. Use `--record` para guardar o CSI bruto.
 
 O detector compara perfis de pelo menos duas amplitudes normalizados pela norma
 L2. O limiar é a mediana das distâncias em repouso mais o maior valor entre
@@ -55,6 +55,29 @@ A calibração ambiental foi inspirada no [RuView](https://github.com/ruvnet/RuV
 O algoritmo local é experimental. Interferência e mudanças de posição das antenas
 também alteram o sinal. Estabilidade não exclui uma pessoa parada. Para avaliar
 o desempenho, compare gravações rotuladas de repouso e movimento no mesmo local.
+
+### Painel interativo e gravação
+
+Gere um relatório com a demonstração acima ou faça uma captura pelo ESP32.
+Escolha nomes novos para cada sessão. Os arquivos existentes são preservados.
+
+```bash
+wifisense-motion --csv demo.csv --report demo.html --changes
+wifisense-motion --port COM5 --record captura.csv --report sessao.html --changes
+```
+
+Encerre a leitura serial com Ctrl+C e abra o HTML no navegador. Ele funciona
+offline e contém dados que podem revelar padrões de atividade. O CSV inclui
+pares I/Q e metadados. Se o relógio do ESP32 retroceder, o monitor insere
+uma pausa artificial de pouco mais de um segundo para recalibrar no replay.
+Essa pausa entra nas estatísticas. A taxa média inclui todas as pausas.
+
+Clique nos gráficos ou arraste o controle para inspecionar uma amostra.
+A reprodução avança 20 pontos por segundo, independentemente da taxa original.
+O painel mostra até 4096 pontos e as primeiras 128 amplitudes de cada perfil.
+Em sessões longas a visualização pode omitir eventos curtos. Os contadores
+usam a sessão inteira. Cada entrada em movimento conta como um episódio.
+O mapa representa subportadoras ao longo da captura e não indica posição física.
 
 ## Estrutura
 
