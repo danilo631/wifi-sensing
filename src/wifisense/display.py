@@ -124,6 +124,10 @@ def _draw_tracks(image, tracks, source, color, room, scale, mask=None):
         left, top = min(xs) - pad, min(ys) - pad
         if room is None:
             _brackets(layer, left, top, max(xs) + pad, max(ys) + pad, color, pad)
+        if {0, 11, 12} <= coords.keys():
+            neck = tuple((a + b) // 2 for a, b in zip(coords[11], coords[12]))
+            cv2.line(layer, coords[0], neck, INK, radius + 1, AA)
+            cv2.line(layer, coords[0], neck, color, max(1, radius - 1), AA)
         for a, b in POSE_CONNECTIONS:
             if a in coords and b in coords:
                 cv2.line(layer, coords[a], coords[b], INK, radius + 1, AA)
@@ -132,8 +136,10 @@ def _draw_tracks(image, tracks, source, color, room, scale, mask=None):
             cv2.circle(layer, xy, radius + 1, INK, -1, AA)
             cv2.circle(layer, xy, radius, color, -1, AA)
             cv2.circle(layer, xy, max(1, radius // 2), WHITE, -1, AA)
-        text = f"{source} #{track.number}   vis {track.visibility:.0%}"
-        if track.posture:
+        text = f"{source} #{track.number}"
+        if not room or len(tracks) == 1:
+            text += f"   vis {track.visibility:.0%}"
+        if track.posture and (not room or len(tracks) == 1):
             text += "   " + track.posture
         _label(
             layer,
@@ -288,7 +294,14 @@ class Display:
             "night": "NOTURNA",
             "camera": "CAMERA",
         }[view.mode]
-        status = f"CAM 1   {len(main)} POSE" if main else "CAM 1   SEM POSE"
+        count = (
+            "SEM POSE"
+            if not main
+            else "1 POSE"
+            if len(main) == 1
+            else f"{len(main)} POSES"
+        )
+        status = f"CAM 1   {count}"
         if source and not hidden:
             if projection.box is None:
                 status += "   /   SEM PAREDE"
