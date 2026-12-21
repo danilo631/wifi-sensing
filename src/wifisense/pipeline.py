@@ -23,6 +23,7 @@ from wifisense.camera import (
 from wifisense.csi import synchronize_observations
 from wifisense.display import Display, View
 from wifisense.fusion import Fusion, wall_box
+from wifisense.metrics import SessionMetrics
 from wifisense.pose import ROLES, PosePredictor
 from wifisense.recording import Recorder
 from wifisense.serial_csi import SerialCsiLogger
@@ -42,6 +43,7 @@ class FrameTiming:
     latency_ms: float | None
     skipped_frames: int
     reconnections: int = 0
+    reference_delta_ms: float | None = None
 
 
 def _csi_status(delta, prediction, details):
@@ -95,12 +97,16 @@ class FrameProcessor:
             reference_poses=job.result() if job is not None else (),
         )
         details = projected.details
+        details["reference_delta_ms"] = (
+            round((match[0] - timestamp) / 1e6, 3) if match is not None else None
+        )
         prediction, delta = None, None
         if matched is not None:
             features, delta_ns = matched
             delta = delta_ns / 1_000_000
             if self.predictor is not None:
                 prediction = self.predictor.predict(features)
+        details["capture_csi_delta_ms"] = round(delta, 3) if delta is not None else None
         if current and current.rhythm:
             cycles = current.rhythm.cycles_per_min
             details["rhythm_state"] = current.rhythm.state
@@ -136,6 +142,8 @@ def run_camera(
     | None = None,
     *,
     reference_camera: str | int | None = None,
+    reference_offset_ms: float = 0,
+    save_video: bool = True,
     projection_box: str | None = None,
     mirror: bool = False,
     pose_session: str = "",
@@ -163,6 +171,12 @@ def run_camera(
             raise ValueError("Escolha duas câmeras diferentes.")
         if is_file(source) != is_file(secondary):
             raise ValueError("Use duas fontes ao vivo ou dois vídeos.")
+    if not math.isfinite(reference_offset_ms) or abs(reference_offset_ms) > 86_400_000:
+        raise ValueError(
+            "Use um deslocamento finito da câmera 2 de até 24 horas em ms."
+        )
+    if reference_offset_ms and (secondary is None or not is_file(source)):
+        raise ValueError("O deslocamento da câmera 2 requer dois vídeos locais.")
     if is_file(source) and serial_port:
         raise ValueError("O CSI serial ao vivo requer uma câmera ao vivo.")
     if csi_csv and (not is_file(source) or serial_port):
@@ -199,7 +213,13 @@ def run_camera(
 
     if any(
         (output_dir / name).exists()
-        for name in ("observations.csv", "csi.csv", "annotated.mp4", "synchronized.csv")
+        for name in (
+            "observations.csv",
+            "csi.csv",
+            "annotated.mp4",
+            "synchronized.csv",
+            "session.json",
+        )
     ):
         raise ValueError(
             "Escolha uma nova pasta de saída para não sobrescrever a captura."
@@ -208,6 +228,10 @@ def run_camera(
     csi_logger = None
     replay = None
     csi_predictor = None
+    metrics = SessionMetrics(
+        reference_offset_ms if secondary is not None else None,
+        "csv" if csi_csv else "serial" if serial_port else None,
+    )
     frame_count = 0
     observations_path = output_dir / "observations.csv"
 
@@ -245,8 +269,10 @@ def run_camera(
         if replay is not None:
             replay.rhythm_enabled = rhythm
             frame_reader.origin = replay.origin
-            if reference:
-                reference.reader.origin = replay.origin
+        if reference and isinstance(frame_reader, VideoReader):
+            reference.reader.origin = frame_reader.origin + round(
+                reference_offset_ms * 1e6
+            )
         signal = replay or csi_logger
         if signal is not None:
             model_path = Path("runs/models/csi_scene_model.pt")
@@ -267,7 +293,9 @@ def run_camera(
             Display(pose_only, on_occlusion),
             rhythm,
         )
-        with Recorder(output_dir, output_fps, session_label) as recorder:
+        with Recorder(
+            output_dir, output_fps, session_label, save_video=save_video
+        ) as recorder:
             last_frame = time.monotonic()
             warned = False
             while True:
@@ -323,13 +351,15 @@ def run_camera(
                         if reference
                         else 0
                     ),
+                    details["reference_delta_ms"],
                 )
+                metrics.update(timestamp_ns, analysis, details, timing, csi_delta_ms)
                 details.update(
                     processing_ms=timing.processing_ms,
                     latency_ms=timing.latency_ms,
                     skipped_frames=timing.skipped_frames,
                     reconnections=timing.reconnections,
-                    csi_source="csv" if replay else "serial" if csi_logger else "",
+                    csi_source=metrics.csi_source or "",
                 )
                 recorder.submit(annotated, timestamp_ns, frame_count, analysis, details)
                 if on_timing is not None:
@@ -353,6 +383,7 @@ def run_camera(
         if not frame_count and isinstance(frame_reader, VideoReader):
             raise ValueError("O vídeo não forneceu nenhum quadro.")
 
+    count = 0
     if signal is not None and (signal.sample_count or replay is not None):
         count = synchronize_observations(
             observations_path,
@@ -380,6 +411,7 @@ def run_camera(
                 f"ignorados. Último erro: {csi_logger.last_invalid_error}"
             )
 
+    metrics.save(output_dir, save_video, count, sync_tolerance_ms)
     return output_dir
 
 

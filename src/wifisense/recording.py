@@ -16,12 +16,13 @@ from .vision import SceneAnalysis
 class Recorder:
     """Keep up to three frames in flight. Never discard a supervised example."""
 
-    def __init__(self, directory: Path, fps: float, label: str):
+    def __init__(self, directory: Path, fps: float, label: str, *, save_video=True):
         self.directory = directory
         self.fps = fps
         self.label = label
         self.pending = deque()
         self.video = None
+        self.save_video = save_video
         self.previous = None
         self.reconnections = 0
         self.failed = False
@@ -35,6 +36,8 @@ class Recorder:
             "skeletons_json",
             "motion",
             "reference_timestamp_ns",
+            "reference_delta_ms",
+            "capture_csi_delta_ms",
             "reference_skeletons_json",
             "projection_source",
             "projected_skeletons_json",
@@ -82,7 +85,12 @@ class Recorder:
         self.wait_for_capacity()
         self.pending.append(
             self.worker.submit(
-                self._record, frame, timestamp, number, analysis, details
+                self._record,
+                frame if self.save_video else None,
+                timestamp,
+                number,
+                analysis,
+                details,
             )
         )
 
@@ -96,7 +104,7 @@ class Recorder:
             self.failed = True
             raise
 
-    def _write(self, frame, timestamp, number, analysis: SceneAnalysis, details):
+    def _write_video(self, frame, timestamp, details):
         size = frame.shape[1], frame.shape[0]
         if self.video is None:
             self.size = size
@@ -137,6 +145,10 @@ class Recorder:
             self.video.write(frame)
             self.index = target
         self.previous = frame
+
+    def _write(self, frame, timestamp, number, analysis: SceneAnalysis, details):
+        if self.save_video:
+            self._write_video(frame, timestamp, details)
         # Never pair old display labels with fresh CSI. For scheduled frames
         # wait only here, on the recorder, for the corresponding inference.
         fraction = ""

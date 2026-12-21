@@ -198,6 +198,8 @@ class ReferenceFrames:
 
     def match(self, timestamp, tolerance):
         if isinstance(self.reader, VideoReader):
+            if timestamp < self.reader.origin:
+                return None
             candidate = self.pending
             while candidate is None or candidate[0] < timestamp - tolerance:
                 candidate = self.reader.next_frame()
@@ -213,7 +215,12 @@ class ReferenceFrames:
                     return candidate
                 candidate = following
         else:
-            candidate = self.pending or self.reader.next_frame(timeout=0)
+            candidate = self.pending
+            # A previously early frame can expire before inference finishes.
+            # Still try the newest one without blocking the main camera.
+            if candidate is None or candidate[0] < timestamp - tolerance:
+                candidate = self.reader.next_frame(timeout=0)
+                self.pending = None
             if candidate is None:
                 return None
         self.pending = None

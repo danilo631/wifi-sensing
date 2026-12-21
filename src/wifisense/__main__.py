@@ -88,6 +88,17 @@ def main() -> None:
         action="store_true",
         help="Exibir a projeção apenas quando a principal estiver sem pessoa detectada",
     )
+    parser.add_argument(
+        "--reference-offset-ms",
+        type=float,
+        default=0,
+        help="Início do segundo vídeo em ms relativo ao principal. Positivo se começou depois",
+    )
+    parser.add_argument(
+        "--no-video",
+        action="store_true",
+        help="Manter a prévia e os dados sem gravar o vídeo anotado",
+    )
     args = parser.parse_args()
 
     try:
@@ -102,6 +113,8 @@ def main() -> None:
             angle=args.angle,
             on_occlusion=args.on_occlusion,
             reference_camera=args.reference_camera,
+            reference_offset_ms=args.reference_offset_ms,
+            save_video=not args.no_video,
             projection_box=args.wall_box,
             pose_session=args.pose_session or "",
             pose_model=args.pose_model,

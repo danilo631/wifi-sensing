@@ -23,6 +23,8 @@ class SensingApp:
 
         self.camera_url = tk.StringVar(value="0")
         self.reference = tk.StringVar()
+        self.reference_offset = tk.StringVar()
+        self.no_video = tk.BooleanVar()
         self.box = tk.StringVar(value="0.15,0.15,0.85,0.9")
         self.mirror = tk.BooleanVar()
         self.low_latency = tk.BooleanVar()
@@ -139,9 +141,10 @@ class SensingApp:
             )
         note(
             sources,
-            "Use um índice USB, /dev/video, endereço HTTP(S) ou RTSP(S), ou vídeos locais de início simultâneo.",
+            "Use um índice USB, /dev/video, endereço HTTP(S) ou RTSP(S), ou vídeos locais.",
         )
         field(sources, "Nome da sessão", self.session_label)
+        option(sources, "Salvar dados sem gravar vídeo", self.no_video)
         option(sources, "Baixa latência ao vivo", self.low_latency)
         option(sources, "Só pose, sem segmentação", self.pose_only)
         note(
@@ -181,6 +184,7 @@ class SensingApp:
             wall, text="Marcar parede na imagem", command=self._pick_wall
         )
         self.pick_button.pack(fill=tk.X, pady=(8, 0))
+        field(wall, "Início do vídeo 2 em ms  ·  relativo ao 1", self.reference_offset)
         option(wall, "Espelhar projeção", self.mirror)
         option(wall, "Projetar só sem detecção na principal", self.occlusion)
         field(
@@ -196,7 +200,7 @@ class SensingApp:
         )
         note(
             wall,
-            "Em treino, escolha a modalidade de coleta. Uma projeção é uma sobreposição 2D na imagem.",
+            "Se o vídeo 2 começou depois, informe um valor positivo. Ao vivo, deixe o início em branco.",
         )
 
         note(
@@ -342,12 +346,14 @@ class SensingApp:
         mode = self.pose_mode.get()
         self._timing = None
         try:
+            offset = float(self.reference_offset.get().strip().replace(",", ".") or 0)
             origin = (
                 int(self.video_start.get()) if self.video_start.get().strip() else None
             )
         except ValueError:
             messagebox.showerror(
-                "Tempo inválido", "Use um número inteiro de nanossegundos."
+                "Tempo inválido",
+                "Verifique o início do vídeo 2 em ms e o tempo do CSV em ns.",
             )
             return
         settings = {
@@ -358,6 +364,8 @@ class SensingApp:
             "csi_csv": self.csi_csv.get().strip() or None,
             "video_start_ns": origin,
             "reference_camera": reference,
+            "reference_offset_ms": offset,
+            "save_video": not self.no_video.get(),
             "baudrate": int(self.baudrate.get()),
             "projection_box": (self.box.get().strip() or None)
             if reference or mode == "Projetar via CSI"
@@ -376,6 +384,7 @@ class SensingApp:
         self._stop_event = threading.Event()
         serial_port = self.serial_port.get().strip() or None
         self._busy(True)
+        self._using_reference = reference is not None
         self._using_signal = bool(serial_port or settings["csi_csv"])
         self._capture_thread = threading.Thread(
             target=self._capture_worker,
@@ -461,6 +470,11 @@ class SensingApp:
                 stats += f" | Análise: {timing.processing_ms:.0f} ms"
             else:
                 stats += f" | Latência: {timing.latency_ms:.0f} ms | Pulados: {timing.skipped_frames}"
+            if self._using_reference:
+                delta = timing.reference_delta_ms
+                stats += (
+                    " | Cam 2 sem par" if delta is None else f" | Cam 2 {delta:+.1f} ms"
+                )
             if timing.reconnections:
                 stats += f" | Reconexões: {timing.reconnections}"
         self.capture_stats.set(stats)
