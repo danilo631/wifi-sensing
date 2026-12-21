@@ -2,25 +2,29 @@
 
 import json
 from dataclasses import dataclass, replace
-from math import cos, radians, sin
 
 import cv2
 import numpy as np
 
+from .dashboard import Dashboard
+from .drawing import (
+    CYAN,
+    FONT,
+    GREEN,
+    INK,
+    MUTED,
+    ORANGE,
+    WHITE,
+    Room,
+    draw_tracks,
+    label,
+)
 from .fusion import Projection, wall_outline
 from .signal_buffer import Signal
 from .tracking import PoseTracker, posture
-from .vision import POSE_CONNECTIONS, SceneAnalysis, draw_analysis
+from .vision import SceneAnalysis, draw_analysis
 
-VIEWS = ("classic", "camera", "night", "room")
-GREEN = (139, 246, 91)
-CYAN = (255, 224, 68)
-ORANGE = (56, 146, 255)
-WHITE = (241, 246, 238)
-MUTED = (170, 185, 166)
-INK = (21, 22, 14)
-AA = cv2.LINE_AA
-FONT = cv2.FONT_HERSHEY_SIMPLEX
+VIEWS = ("classic", "camera", "night", "room", "dashboard")
 
 
 @dataclass(frozen=True)
@@ -33,124 +37,14 @@ class View:
             raise ValueError("Vista inválida ou ângulo fora de -180 a 180 graus.")
 
     def key(self, key):
-        if key in b"1234":
+        if ord("1") <= key < ord("1") + len(VIEWS):
             return View(VIEWS[key - ord("1")], self.angle)
         if key in (ord("a"), ord("d")):
             return View(
-                "room",
+                "dashboard" if self.mode == "dashboard" else "room",
                 (self.angle + (15 if key == ord("d") else -15) + 180) % 360 - 180,
             )
         return self
-
-
-class Room:
-    """Project an image-aligned pose plane. Only landmark z gives local depth."""
-
-    def __init__(self, width, height, angle):
-        self.w, self.h = width, height
-        self.aspect = width / height
-        self.s, self.c = sin(radians(angle)), cos(radians(angle))
-        self.scale = min(height * 0.66, width * 0.74 / max(1, self.aspect))
-        self.base = np.empty((height, width, 3), np.uint8)
-        self.base[:] = np.linspace((17, 13, 9), (35, 29, 13), height)[:, None]
-        for i in range(-12, 13):
-            t = i / 8
-            color = (72, 83, 37) if i == 0 else (49, 56, 27)
-            cv2.line(
-                self.base, self.point(t, 1, -1.5), self.point(t, 1, 1.5), color, 1, AA
-            )
-            cv2.line(
-                self.base, self.point(-1.5, 1, t), self.point(1.5, 1, t), color, 1, AA
-            )
-        for x in (-0.5, 0.5):
-            cv2.line(
-                self.base, self.point(x, 0, 0), self.point(x, 1, 0), (66, 74, 42), 1, AA
-            )
-        cv2.line(
-            self.base,
-            self.point(-0.5, 0, 0),
-            self.point(0.5, 0, 0),
-            (66, 74, 42),
-            1,
-            AA,
-        )
-
-    def point(self, x, y, z):
-        horizontal = self.c * x + self.s * z
-        depth = self.c * z - self.s * x
-        return (
-            round(self.w * 0.5 + self.scale * self.aspect * horizontal),
-            round(self.h * 0.50 + self.scale * (y - 0.5 - 0.26 * depth)),
-        )
-
-    def landmark(self, p):
-        return self.point(p.x - 0.5, p.y, p.z or 0.0)
-
-
-def _label(image, text, position, color, scale, background=False):
-    h, w = image.shape[:2]
-    width, height = cv2.getTextSize(text, FONT, scale, 1)[0]
-    if width > w - 12:
-        scale *= max(0.05, (w - 12) / width)
-        width, height = cv2.getTextSize(text, FONT, scale, 1)[0]
-    x, y = position
-    x = max(4, min(x, w - width - 5))
-    y = max(height + 3, min(y, h - 6))
-    if background:
-        cv2.rectangle(image, (x - 4, y - height - 4), (x + width + 4, y + 4), INK, -1)
-    cv2.putText(image, text, (x, y), FONT, scale, color, 1, AA)
-
-
-def _brackets(image, x, y, right, bottom, color, size):
-    for a, dx in ((x, size), (right, -size)):
-        for b, dy in ((y, size), (bottom, -size)):
-            cv2.line(image, (a + dx, b), (a, b), color, 1, AA)
-            cv2.line(image, (a, b), (a, b + dy), color, 1, AA)
-
-
-def _draw_tracks(image, tracks, source, color, room, scale, mask=None):
-    h, w = image.shape[:2]
-    layer = image.copy() if mask is not None else image
-    radius = max(2, round(scale * 6))
-    for track in tracks:
-        coords = {
-            p.index: room.landmark(p)
-            if room
-            else (round(p.x * (w - 1)), round(p.y * (h - 1)))
-            for p in track.pose.keypoints
-        }
-        xs, ys = zip(*coords.values())
-        pad = radius * 3
-        left, top = min(xs) - pad, min(ys) - pad
-        if room is None:
-            _brackets(layer, left, top, max(xs) + pad, max(ys) + pad, color, pad)
-        if {0, 11, 12} <= coords.keys():
-            neck = tuple((a + b) // 2 for a, b in zip(coords[11], coords[12]))
-            cv2.line(layer, coords[0], neck, INK, radius + 1, AA)
-            cv2.line(layer, coords[0], neck, color, max(1, radius - 1), AA)
-        for a, b in POSE_CONNECTIONS:
-            if a in coords and b in coords:
-                cv2.line(layer, coords[a], coords[b], INK, radius + 1, AA)
-                cv2.line(layer, coords[a], coords[b], color, max(1, radius - 1), AA)
-        for xy in coords.values():
-            cv2.circle(layer, xy, radius + 1, INK, -1, AA)
-            cv2.circle(layer, xy, radius, color, -1, AA)
-            cv2.circle(layer, xy, max(1, radius // 2), WHITE, -1, AA)
-        text = f"{source} #{track.number}"
-        if not room or len(tracks) == 1:
-            text += f"   vis {track.visibility:.0%}"
-        if track.posture and (not room or len(tracks) == 1):
-            text += "   " + track.posture
-        _label(
-            layer,
-            text,
-            (left + 4, max(int(92 * scale), top - 7)),
-            color,
-            scale * 0.86,
-            True,
-        )
-    if mask is not None:
-        cv2.copyTo(layer, mask.astype(np.uint8), image)
 
 
 def _signal_panel(image, signal: Signal | None, scale):
@@ -162,7 +56,7 @@ def _signal_panel(image, signal: Signal | None, scale):
     panel = image[h - height - 6 : h - 6, 6 : 6 + width]
     cv2.addWeighted(panel, 0.18, np.full_like(panel, INK), 0.82, 0, panel)
     if signal is None:
-        _label(panel, "CSI  /  sem amostra", (6, height // 2), MUTED, scale * 0.84)
+        label(panel, "CSI  /  sem amostra", (6, height // 2), MUTED, scale * 0.84)
         return
     features = signal.sample.features
     amps = [v for k, v in features.items() if k.startswith("amplitude_")]
@@ -170,7 +64,7 @@ def _signal_panel(image, signal: Signal | None, scale):
     header = f"CSI  /  {len(amps)} subport."
     if rssi is not None:
         header += f"   {rssi:.0f} dBm"
-    _label(panel, header, (6, round(height * 0.21)), WHITE, scale * 0.82)
+    label(panel, header, (6, round(height * 0.21)), WHITE, scale * 0.82)
     if amps:
         # Max pooling keeps narrow peaks when there are more bins than pixels.
         n = min(len(amps), width - 12)
@@ -189,7 +83,7 @@ def _signal_panel(image, signal: Signal | None, scale):
         state += f"   {signal.rhythm.cycles_per_min:.0f} ciclos/min"
     elif signal.motion.score is not None and signal.motion.threshold:
         state += f"   {signal.motion.score / signal.motion.threshold:.1f}x limiar"
-    _label(
+    label(
         panel,
         state,
         (6, height - 6),
@@ -220,6 +114,7 @@ class Display:
         self.room_key = None
         self.contrast = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         self.start = None
+        self.dashboard = Dashboard()
 
     def render(
         self,
@@ -232,6 +127,8 @@ class Display:
         has_signal: bool,
     ):
         h, w = frame.shape[:2]
+        if signal is not None:
+            self.dashboard.history.add(signal)
         if self.start is None:
             self.start = timestamp
         main = self.primary.update(timestamp, analysis.skeletons, w / h)
@@ -250,7 +147,7 @@ class Display:
         tracks = _serialize_tracks(main, "camera1") + _serialize_tracks(other, source)
         projection.details.update(
             view=view.mode,
-            view_angle=view.angle if view.mode == "room" else "",
+            view_angle=view.angle if view.mode in ("room", "dashboard") else "",
             projection_visible=int(bool(other)),
             tracks_json=json.dumps(tracks, separators=(",", ":")),
         )
@@ -260,40 +157,8 @@ class Display:
                 projection.draw(image)
             return image
 
-        room = None
-        if view.mode == "room":
-            if self.room_key != (w, h, view.angle):
-                self.room_key = (w, h, view.angle)
-                self.room = Room(w, h, view.angle)
-            room = self.room
-            image = room.base.copy()
-        elif view.mode == "night":
-            gray = self.contrast.apply(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-            low = cv2.convertScaleAbs(gray, alpha=0.30)
-            image = cv2.merge((low, gray, low))
-        else:
-            image = frame.copy()
-
-        scale = min(1.0, max(0.30, min(h / 870, w / 1450)))
         color = CYAN if source == "camera2" else ORANGE
         name = "CAM 2" if source == "camera2" else "CSI EXP"
-        if not hidden and projection.box and not room:
-            cv2.polylines(
-                image, [wall_outline(frame, projection.box)], True, color, 1, AA
-            )
-        if has_signal:
-            _signal_panel(image, signal, scale)
-        _draw_tracks(
-            image, other, name, color, room, scale, None if room else projection.mask
-        )
-        _draw_tracks(image, main, "CAM 1", GREEN, room, scale)
-        bar = max(18, round(57 * scale))
-        cv2.rectangle(image, (0, 0), (w, bar), INK, -1)
-        title = {
-            "room": f"SALA 3D   {view.angle} deg",
-            "night": "NOTURNA",
-            "camera": "CAMERA",
-        }[view.mode]
         count = (
             "SEM POSE"
             if not main
@@ -315,8 +180,62 @@ class Display:
                     status += f"   {projection.score:.0%}"
         elapsed = (timestamp - self.start) // 1_000_000_000
         timer = f"{elapsed // 60:02d}:{elapsed % 60:02d}"
+        if view.mode == "dashboard":
+            return self.dashboard.render(
+                frame,
+                timestamp,
+                main,
+                other,
+                name,
+                color,
+                projection,
+                hidden,
+                status,
+                timer,
+                view.angle,
+                signal,
+                has_signal,
+            )
+
+        room = None
+        if view.mode == "room":
+            if self.room_key != (w, h, view.angle):
+                self.room_key = (w, h, view.angle)
+                self.room = Room(w, h, view.angle)
+            room = self.room
+            image = room.base.copy()
+        elif view.mode == "night":
+            gray = self.contrast.apply(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+            low = cv2.convertScaleAbs(gray, alpha=0.30)
+            image = cv2.merge((low, gray, low))
+        else:
+            image = frame.copy()
+
+        scale = min(1.0, max(0.30, min(h / 870, w / 1450)))
+        if not hidden and projection.box and not room:
+            cv2.polylines(
+                image,
+                [wall_outline(frame, projection.box)],
+                True,
+                color,
+                1,
+                cv2.LINE_AA,
+            )
+        if has_signal:
+            _signal_panel(image, signal, scale)
+        draw_tracks(
+            image, other, name, color, room, scale, None if room else projection.mask
+        )
+        draw_tracks(image, main, "CAM 1", GREEN, room, scale)
+        bar = max(18, round(57 * scale))
+        cv2.rectangle(image, (0, 0), (w, bar), INK, -1)
+        title = {
+            "room": f"SALA 3D   {view.angle} deg",
+            "night": "NOTURNA",
+            "camera": "CAMERA",
+        }[view.mode]
         header = f"{title}     |     {status}     |     {timer}"
-        _label(image, header, (10, round(bar * 0.69)), WHITE, scale)
+        label(image, header, (10, round(bar * 0.69)), WHITE, scale)
         if room:
             text = (
                 "Z relativo da pose  /  projecao plana"
@@ -324,5 +243,5 @@ class Display:
                 else "Z relativo"
             )
             width = cv2.getTextSize(text, FONT, scale * 0.82, 1)[0][0]
-            _label(image, text, (w - width - 10, h - 11), MUTED, scale * 0.82, True)
+            label(image, text, (w - width - 10, h - 11), MUTED, scale * 0.82, True)
         return image

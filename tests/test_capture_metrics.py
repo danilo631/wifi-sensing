@@ -93,3 +93,27 @@ def test_session_file_never_overwritten(tmp_path):
     with pytest.raises(ValueError, match="nova pasta"):
         pipeline.run_camera(0, output_dir=tmp_path)
     assert path.read_text() == "existing"
+
+
+def test_summary_separates_live_matches_from_final_join(tmp_path):
+    from types import SimpleNamespace
+
+    from wifisense.metrics import SessionMetrics
+    from wifisense.pipeline import FrameTiming
+
+    metrics = SessionMetrics(None, "serial")
+    for t in range(2):
+        metrics.update(
+            t * 50_000_000,
+            SimpleNamespace(skeletons=()),
+            {"projection_visible": 0},
+            FrameTiming(18, 20 + t * 4, 1),
+            None if t == 0 else 7,
+        )
+    metrics.save(tmp_path, True, 2, 100)
+    summary = json.loads((tmp_path / "session.json").read_text())
+    assert summary["csi"]["matched"] == 1
+    assert summary["csi"]["synchronized_rows"] == 2
+    assert summary["csi"]["coverage_percent"] == 50
+    assert summary["reference"] is None
+    assert summary["mean_latency_ms"] == 22

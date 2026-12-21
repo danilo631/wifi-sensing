@@ -82,6 +82,7 @@ def test_view_keys_and_depth():
     assert View().key(ord("3")).mode == "night"
     assert View().key(ord("4")).key(ord("a")).angle == 10
     assert View().key(255) == View()
+    assert View().key(ord("5")).key(ord("d")) == View("dashboard", 40)
     room = Room(640, 360, 90)
     assert (
         room.landmark(PoseKeypoint(11, 0.5, 0.4, 1, 0.2))[0]
@@ -89,7 +90,7 @@ def test_view_keys_and_depth():
     )
 
 
-@pytest.mark.parametrize("mode", ["classic", "night", "room", "camera"])
+@pytest.mark.parametrize("mode", ["classic", "night", "room", "camera", "dashboard"])
 def test_view_switches_only_on_evidence_and_preserves_raw_data(mode):
     frame = np.full((350, 620, 3), 80, np.uint8)
     fusion = Fusion(None, True, None, wall_box(WALL), False, "", 10)

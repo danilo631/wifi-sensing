@@ -16,6 +16,7 @@ VIEWS_PT = {
     "Câmera": "camera",
     "Noturna": "night",
     "Sala 3D": "room",
+    "Painel": "dashboard",
     "Clássica": "classic",
 }
 
@@ -181,3 +182,61 @@ class WallPicker(tk.Toplevel):
     def _save(self):
         self.target.set(self.value)
         self.destroy()
+
+
+def show_summary(root, data):
+    """Present acquisition quality separately from the offline CSI join."""
+    rows = [
+        ("Quadros processados", str(data["frames"])),
+        ("Intervalo entre o primeiro e o último", f"{data['elapsed_s']:.2f} s"),
+        ("Quadros com pose na principal", str(data["camera_pose_frames"])),
+        ("Quadros com projeção", str(data["projection_frames"])),
+        ("Vídeo salvo", "Sim" if data["video_saved"] else "Não"),
+    ]
+    if data["frames_per_second"] is not None:
+        rows.append(("Quadros por segundo", f"{data['frames_per_second']:.1f}"))
+    if data["mean_latency_ms"] is not None:
+        rows.extend(
+            [
+                ("Latência média até a prévia", f"{data['mean_latency_ms']:.1f} ms"),
+                ("Quadros pulados", str(data["skipped_frames"])),
+                ("Reconexões", str(data["reconnections"])),
+            ]
+        )
+    for key, title in (("reference", "Câmera 2"), ("csi", "CSI")):
+        link = data[key]
+        if link is None:
+            continue
+        rows.append(
+            (f"{title} durante a captura", f"{link['matched']} de {data['frames']}")
+        )
+        if link["mean_absolute_ms"] is not None:
+            rows.append(
+                (
+                    f"{title} · diferença média absoluta",
+                    f"{link['mean_absolute_ms']:.1f} ms",
+                )
+            )
+    if data["csi"]:
+        rows.append(
+            (
+                "CSI após a sincronização final",
+                f"{data['csi']['synchronized_rows']} de {data['frames']}",
+            )
+        )
+
+    window = tk.Toplevel(root, background=BG)
+    window.title("Resumo da sessão")
+    window.transient(root)
+    content = ttk.Frame(window, padding=18)
+    content.pack(fill=tk.BOTH, expand=True)
+    for index, (name, value) in enumerate(rows):
+        ttk.Label(content, text=name).grid(row=index, column=0, sticky="w", pady=4)
+        ttk.Label(content, text=value, style="Accent.TLabel").grid(
+            row=index, column=1, sticky="e", padx=(28, 0)
+        )
+    ttk.Button(content, text="Fechar", command=window.destroy).grid(
+        row=len(rows), column=1, sticky="e", pady=(12, 0)
+    )
+    window.bind("<Escape>", lambda e: window.destroy())
+    return window

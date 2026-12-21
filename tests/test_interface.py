@@ -19,9 +19,10 @@ def test_few_subcarriers_leave_the_graph_labels_clear():
     assert not bars[400:419, :].any()
 
 
-def test_wall_selection_and_switching_views(monkeypatch):
+def test_wall_selection_and_switching_views(monkeypatch, tmp_path):
     tk = pytest.importorskip("tkinter")
     from wifisense.gui import SensingApp
+    from wifisense.metrics import SessionMetrics
     from wifisense.widgets import WallPicker
 
     try:
@@ -31,6 +32,21 @@ def test_wall_selection_and_switching_views(monkeypatch):
     try:
         monkeypatch.setattr(SensingApp, "_available_ports", staticmethod(list))
         app = SensingApp(root)
+        assert app.summary_button.instate(["disabled"])
+        SessionMetrics(0, "csv").save(tmp_path, False, 0, 100)
+        app._events.put(("capture_done", str(tmp_path)))
+        app._poll_queues()
+        assert not app.summary_button.instate(["disabled"])
+        app.summary_button.invoke()
+        summary = next(
+            widget
+            for widget in root.winfo_children()
+            if isinstance(widget, tk.Toplevel)
+        )
+        assert summary.title() == "Resumo da sessão"
+        summary.destroy()
+        app.view_name.set("Painel")
+        assert app._view == View("dashboard", 25)
         app.view_name.set("Sala 3D")
         app.angle.set(-35)
         assert app._view == View("room", -35)

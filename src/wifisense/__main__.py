@@ -75,7 +75,7 @@ def main() -> None:
         "--view",
         choices=VIEWS,
         default="classic",
-        help="Vista de saída. Teclas 1 a 4 alternam durante a sessão",
+        help="Vista de saída. Teclas 1 a 5 alternam durante a sessão",
     )
     parser.add_argument(
         "--angle",

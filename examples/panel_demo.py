@@ -67,7 +67,7 @@ def frames():
     mask = np.zeros((H, W), np.uint8)
     signal = SignalBuffer()
     display = Display(on_occlusion=True)
-    for i in range(14 * FPS):
+    for i in range(19 * FPS):
         t = i / FPS
         clock = round(t * 1e9)
         scene = background.copy()
@@ -85,7 +85,9 @@ def frames():
                 ),
             )
         else:
-            view = View("room", round(42 * sin((t - 8) * pi / 3)))
+            view = View(
+                "room" if t < 14 else "dashboard", round(42 * sin((t - 8) * pi / 3))
+            )
             primary = tuple(
                 skeleton(0.24 + 0.26 * j, t / 2 + j / 3, 0.3 * (1 + sin(t * 2 + j)))
                 for j in range(3)

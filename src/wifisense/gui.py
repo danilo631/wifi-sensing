@@ -1,3 +1,4 @@
+import json
 import queue
 import threading
 import tkinter as tk
@@ -11,7 +12,13 @@ from wifisense.display import View
 from wifisense.pipeline import FrameTiming, run_camera
 from wifisense.pose import DEFAULT_MODEL, ROLES, train_pose
 from wifisense.train import CsiPrediction, train_csi_model
-from wifisense.widgets import VIEWS_PT, WallPicker, preview_image, setup_style
+from wifisense.widgets import (
+    VIEWS_PT,
+    WallPicker,
+    preview_image,
+    setup_style,
+    show_summary,
+)
 
 
 class SensingApp:
@@ -24,6 +31,8 @@ class SensingApp:
         self.camera_url = tk.StringVar(value="0")
         self.reference = tk.StringVar()
         self.reference_offset = tk.StringVar()
+        self.tolerance = tk.StringVar(value="100")
+        self._summary_path = None
         self.no_video = tk.BooleanVar()
         self.box = tk.StringVar(value="0.15,0.15,0.85,0.9")
         self.mirror = tk.BooleanVar()
@@ -88,6 +97,14 @@ class SensingApp:
             style="Start.TButton",
         )
         self.start_button.pack(side=tk.RIGHT, padx=8)
+
+        self.summary_button = ttk.Button(
+            header,
+            text="Resumo da sessão",
+            command=self._show_summary,
+            state=tk.DISABLED,
+        )
+        self.summary_button.pack(side=tk.RIGHT, padx=8)
 
         tabs = ttk.Notebook(container, width=337)
         tabs.grid(row=1, column=0, sticky="nsew", padx=(0, 16))
@@ -173,6 +190,7 @@ class SensingApp:
             button=("Abrir...", self._choose_csv),
         )
         field(signal, "Início do vídeo em ns  ·  opcional", self.video_start)
+        field(signal, "Tolerância de câmera e CSI em ms", self.tolerance)
         option(signal, "Analisar oscilações do CSI", self.rhythm)
         note(
             signal,
@@ -346,6 +364,7 @@ class SensingApp:
         mode = self.pose_mode.get()
         self._timing = None
         try:
+            tolerance = float(self.tolerance.get().strip().replace(",", "."))
             offset = float(self.reference_offset.get().strip().replace(",", ".") or 0)
             origin = (
                 int(self.video_start.get()) if self.video_start.get().strip() else None
@@ -353,7 +372,7 @@ class SensingApp:
         except ValueError:
             messagebox.showerror(
                 "Tempo inválido",
-                "Verifique o início do vídeo 2 em ms e o tempo do CSV em ns.",
+                "Confira a tolerância e o início do vídeo 2 em ms e o tempo do CSV em ns.",
             )
             return
         settings = {
@@ -365,6 +384,7 @@ class SensingApp:
             "video_start_ns": origin,
             "reference_camera": reference,
             "reference_offset_ms": offset,
+            "sync_tolerance_ms": tolerance,
             "save_video": not self.no_video.get(),
             "baudrate": int(self.baudrate.get()),
             "projection_box": (self.box.get().strip() or None)
@@ -384,6 +404,7 @@ class SensingApp:
         self._stop_event = threading.Event()
         serial_port = self.serial_port.get().strip() or None
         self._busy(True)
+        self.summary_button.configure(state=tk.DISABLED)
         self._using_reference = reference is not None
         self._using_signal = bool(serial_port or settings["csi_csv"])
         self._capture_thread = threading.Thread(
@@ -561,6 +582,8 @@ class SensingApp:
                         else:
                             self.status.set(payload)
                 elif event == "capture_done":
+                    self._summary_path = Path(payload) / "session.json"
+                    self.summary_button.configure(state=tk.NORMAL)
                     self._capture_finished(f"Captura salva em {payload}")
                 elif event == "capture_error":
                     self._capture_finished(f"Captura falhou: {payload}")
@@ -594,6 +617,16 @@ class SensingApp:
             self.root.destroy()
             return
         self.root.after(16, self._poll_queues)
+
+    def _show_summary(self):
+        try:
+            data = json.loads(self._summary_path.read_text(encoding="utf-8"))
+            show_summary(self.root, data)
+        except (ValueError, KeyError, TypeError, OSError):
+            messagebox.showerror(
+                "Resumo indisponível",
+                "Confira o arquivo session.json da última captura.",
+            )
 
     def _capture_finished(self, message: str) -> None:
         self.status.set(message)
