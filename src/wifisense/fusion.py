@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from .pose import WINDOW, PosePredictor, encode_window, target_for
-from .serial_csi import SerialCsiLogger
+from .signal_buffer import SignalBuffer
 from .vision import PoseCamera, PoseKeypoint, PoseSkeleton, draw_skeletons
 
 
@@ -63,7 +63,7 @@ def serialize(poses):
 
 @dataclass
 class Fusion:
-    logger: SerialCsiLogger | None
+    logger: SignalBuffer | None
     detector: PoseCamera | None
     model: PosePredictor | None
     box: tuple | str | None

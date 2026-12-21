@@ -25,8 +25,15 @@ from wifisense.fusion import Fusion, wall_box
 from wifisense.pose import ROLES, PosePredictor
 from wifisense.recording import Recorder
 from wifisense.serial_csi import SerialCsiLogger
+from wifisense.signal_buffer import CsiReplay
 from wifisense.train import CsiModelPredictor, CsiPrediction
-from wifisense.vision import PoseCamera, SceneSegmenter, draw_analysis, draw_status
+from wifisense.vision import (
+    PoseCamera,
+    PoseOnly,
+    SceneSegmenter,
+    draw_analysis,
+    draw_status,
+)
 
 
 @dataclass(frozen=True)
@@ -34,6 +41,7 @@ class FrameTiming:
     processing_ms: float
     latency_ms: float | None
     skipped_frames: int
+    reconnections: int = 0
 
 
 def run_camera(
@@ -58,6 +66,10 @@ def run_camera(
     pose_session: str = "",
     pose_model: str | Path | None = None,
     low_latency: bool = False,
+    pose_only: bool = False,
+    csi_csv: str | Path | None = None,
+    video_start_ns: int | None = None,
+    rhythm: bool = False,
     baudrate: int = 921600,
     on_timing: Callable[[FrameTiming], None] | None = None,
 ) -> Path:
@@ -72,9 +84,20 @@ def run_camera(
             raise ValueError("Use duas fontes ao vivo ou dois vídeos.")
     if is_file(source) and serial_port:
         raise ValueError("O CSI serial ao vivo requer uma câmera ao vivo.")
-    if pose_session and (pose_session not in ROLES or not serial_port or pose_model):
+    if csi_csv and (not is_file(source) or serial_port):
+        raise ValueError("Use CSV CSI apenas com vídeo local e sem porta serial.")
+    if video_start_ns is not None and (not csi_csv or video_start_ns < 0):
+        raise ValueError("O início do vídeo requer CSV CSI e tempo não negativo.")
+    if pose_only and projection_box == "auto":
+        raise ValueError("No modo só pose, indique manualmente os limites da parede.")
+    if pose_only and model_id:
+        raise ValueError("O modelo de segmentação é incompatível com o modo só pose.")
+    has_signal = bool(csi_csv or serial_port)
+    if rhythm and not has_signal:
+        raise ValueError("A análise de oscilações requer CSI serial ou CSV.")
+    if pose_session and (pose_session not in ROLES or not has_signal or pose_model):
         raise ValueError("Sessão de pose requer ESP32 e captura sem modelo de pose.")
-    if pose_model and (not serial_port or secondary is not None or not projection_box):
+    if pose_model and (not has_signal or secondary is not None or not projection_box):
         raise ValueError(
             "Inferência de pose requer ESP32, área de projeção e câmera principal apenas."
         )
@@ -100,6 +123,7 @@ def run_camera(
         )
     pose_predictor = PosePredictor(pose_model) if pose_model else None
     csi_logger = None
+    replay = None
     csi_predictor = None
     frame_count = 0
     observations_path = output_dir / "observations.csv"
@@ -108,7 +132,10 @@ def run_camera(
         model_args = {"model_id": model_id} if model_id else {}
         if low_latency and not is_file(source):
             model_args["low_latency"] = True
-        segmenter = SceneSegmenter(**model_args)
+        if csi_csv:
+            replay = CsiReplay(csi_csv, video_start_ns)
+            stack.callback(replay.close)
+        segmenter = PoseOnly() if pose_only else SceneSegmenter(**model_args)
         stack.callback(segmenter.close)
         ref_pose = None
         reference = None
@@ -129,15 +156,23 @@ def run_camera(
                 output_dir / "csi.csv",
                 baudrate=baudrate,
             )
+            csi_logger.rhythm_enabled = rhythm
             csi_logger.start()
             stack.callback(csi_logger.stop)
+        if replay is not None:
+            replay.rhythm_enabled = rhythm
+            frame_reader.origin = replay.origin
+            if reference:
+                reference.reader.origin = replay.origin
+        signal = replay or csi_logger
+        if signal is not None:
             model_path = Path("runs/models/csi_scene_model.pt")
             if model_path.is_file():
                 csi_predictor = CsiModelPredictor.from_file(model_path)
 
         tolerance = round(sync_tolerance_ms * 1_000_000)
         fusion = Fusion(
-            csi_logger, ref_pose, pose_predictor, box, mirror, pose_session, tolerance
+            signal, ref_pose, pose_predictor, box, mirror, pose_session, tolerance
         )
         with Recorder(output_dir, output_fps, session_label) as recorder:
             while True:
@@ -159,12 +194,14 @@ def run_camera(
                 started = time.monotonic_ns()
                 timestamp_ns, frame = frame_item
                 skipped = getattr(frame_reader, "skipped_frames", 0)
+                if replay is not None:
+                    replay.advance(timestamp_ns)
                 matched_sample = (
-                    csi_logger.nearest_sample(
+                    signal.nearest_sample(
                         timestamp_ns,
                         tolerance,
                     )
-                    if csi_logger is not None
+                    if signal is not None
                     else None
                 )
                 paired = reference.match(timestamp_ns, tolerance) if reference else None
@@ -173,12 +210,13 @@ def run_camera(
                     if ref_worker is not None and paired is not None
                     else None
                 )
+                current = signal.current(timestamp_ns, tolerance) if rhythm else None
                 snapshot = fusion.snapshot(timestamp_ns, paired)
                 analysis = segmenter.analyze(
                     frame,
                     timestamp_ms=timestamp_ns // 1_000_000,
                 )
-                annotated = draw_analysis(frame, analysis)
+                annotated = draw_analysis(frame, analysis, pose_only=pose_only)
                 details = fusion.apply(
                     annotated,
                     timestamp_ns,
@@ -195,7 +233,7 @@ def run_camera(
                     if csi_predictor is not None:
                         prediction = csi_predictor.predict(features)
 
-                if csi_logger is not None:
+                if signal is not None:
                     if csi_delta_ms is None:
                         csi_status = "CSI sem amostra sincronizada"
                     else:
@@ -209,6 +247,12 @@ def run_camera(
                         )
                     if details["motion"]:
                         csi_status += " | " + details["motion"]
+                    if current and current.rhythm:
+                        cycles = current.rhythm.cycles_per_min
+                        details["rhythm_state"] = current.rhythm.state
+                        details["rhythm_cpm"] = cycles if cycles is not None else ""
+                        if cycles is not None:
+                            csi_status += f" | sinal {cycles:.0f} ciclos/min"
                     annotated = draw_status(annotated, csi_status)
 
                 ready = time.monotonic_ns()
@@ -218,11 +262,19 @@ def run_camera(
                     if isinstance(frame_reader, VideoReader)
                     else round((ready - timestamp_ns) / 1e6, 3),
                     skipped,
+                    getattr(frame_reader, "reconnections", 0)
+                    + (
+                        getattr(reference.reader, "reconnections", 0)
+                        if reference
+                        else 0
+                    ),
                 )
                 details.update(
                     processing_ms=timing.processing_ms,
                     latency_ms=timing.latency_ms,
                     skipped_frames=timing.skipped_frames,
+                    reconnections=timing.reconnections,
+                    csi_source="csv" if replay else "serial" if csi_logger else "",
                 )
                 recorder.submit(annotated, timestamp_ns, frame_count, analysis, details)
                 if on_timing is not None:
@@ -231,7 +283,7 @@ def run_camera(
                     on_frame(
                         annotated.copy(),
                         frame_count,
-                        csi_logger.sample_count if csi_logger is not None else 0,
+                        signal.sample_count if signal is not None else 0,
                         csi_delta_ms,
                         prediction,
                     )
@@ -244,24 +296,22 @@ def run_camera(
         if not frame_count and isinstance(frame_reader, VideoReader):
             raise ValueError("O vídeo não forneceu nenhum quadro.")
 
+    if signal is not None and signal.sample_count:
+        count = synchronize_observations(
+            observations_path,
+            csi_csv or output_dir / "csi.csv",
+            output_dir / "synchronized.csv",
+            tolerance_ms=sync_tolerance_ms,
+        )
+        print(
+            f"{signal.sample_count} amostras CSI processadas, {count} quadros sincronizados."
+        )
+    elif csi_logger is not None:
+        print(
+            "AVISO: nenhum pacote CSI foi recebido. Confira a rede de 2,4 GHz, "
+            "a conexão do ESP32 e a porta serial."
+        )
     if csi_logger is not None:
-        if csi_logger.sample_count:
-            synchronized_path = output_dir / "synchronized.csv"
-            count = synchronize_observations(
-                observations_path,
-                output_dir / "csi.csv",
-                synchronized_path,
-                tolerance_ms=sync_tolerance_ms,
-            )
-            print(
-                f"{csi_logger.sample_count} amostras CSI gravadas; "
-                f"{count} quadros sincronizados."
-            )
-        else:
-            print(
-                "AVISO: nenhum pacote CSI foi recebido. Confira a rede de 2,4 GHz, "
-                "a conexão do ESP32 e a porta serial."
-            )
         if csi_logger.dropped_count:
             print(
                 f"AVISO: o ESP32 descartou {csi_logger.dropped_count} "

@@ -55,12 +55,30 @@ def main() -> None:
         action="store_true",
         help="Ao vivo, segmenta em segundo plano a 224x224, até 5 vezes/s",
     )
+    parser.add_argument(
+        "--pose-only",
+        action="store_true",
+        help="Executa apenas a pose visual, sem carregar SegFormer",
+    )
+    parser.add_argument("--csi-csv", help="Reproduzir CSV CSI com vídeo local")
+    parser.add_argument(
+        "--video-start-ns",
+        type=int,
+        help="Timestamp do primeiro quadro no relógio do CSV, em ns",
+    )
+    parser.add_argument(
+        "--rhythm", action="store_true", help="Analisar oscilações do sinal CSI"
+    )
     args = parser.parse_args()
 
     try:
         output_dir = run_camera(
             camera_url=args.camera_url,
             low_latency=args.low_latency,
+            pose_only=args.pose_only,
+            csi_csv=args.csi_csv,
+            video_start_ns=args.video_start_ns,
+            rhythm=args.rhythm,
             reference_camera=args.reference_camera,
             projection_box=args.wall_box,
             pose_session=args.pose_session or "",

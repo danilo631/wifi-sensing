@@ -8,6 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 from .vision import SceneAnalysis
 
@@ -22,6 +23,7 @@ class Recorder:
         self.pending = deque()
         self.video = None
         self.previous = None
+        self.reconnections = 0
         self.failed = False
         self.index = -1
         self.fields = (
@@ -45,6 +47,10 @@ class Recorder:
             "latency_ms",
             "skipped_frames",
             "segmentation_age_ms",
+            "reconnections",
+            "csi_source",
+            "rhythm_state",
+            "rhythm_cpm",
         )
 
     def __enter__(self):
@@ -105,6 +111,21 @@ class Recorder:
             raise ValueError("A resolução da câmera mudou durante a gravação.")
 
         target = round((timestamp - self.start) * self.fps / 1e9)
+        # Signal a discontinuity instead of freezing an old skeleton across
+        # a camera outage. Preserve the MP4 timeline for subsequent replay.
+        if details.get("reconnections", 0) > self.reconnections:
+            self.reconnections = details["reconnections"]
+            self.previous = np.zeros_like(frame)
+            cv2.putText(
+                self.previous,
+                "Reconectando",
+                (12, 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (230, 230, 230),
+                1,
+                cv2.LINE_AA,
+            )
         while self.index < target - 1:
             self.video.write(self.previous)
             self.index += 1

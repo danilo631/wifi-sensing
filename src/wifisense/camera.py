@@ -43,6 +43,8 @@ class _LatestFrameReader:
         self.frames: queue.Queue[tuple[int, np.ndarray]] = queue.Queue(maxsize=1)
         self.error: Exception | None = None
         self.skipped_frames = 0
+        self.reconnections = 0
+        self.reopen = None
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._read_loop,
@@ -65,23 +67,45 @@ class _LatestFrameReader:
 
     def stop(self) -> None:
         self._stop.set()
-        self._thread.join(timeout=2)
-        if self._thread.is_alive():
-            self.capture.release()
-            self._thread.join(timeout=2)
+        # Never release a decoder from another thread while read() is active.
+        self._thread.join(timeout=5)
         if self._thread.is_alive():
             raise RuntimeError("A thread de leitura da câmera não encerrou.")
+
+    def _recover(self):
+        if self.reopen is None:
+            raise RuntimeError("O stream da câmera terminou.")
+        self.capture.release()
+        # Back off on consecutive failures, including streams which open but
+        # never return a frame. Cancellation interrupts the backoff.
+        for delay in (0.2, 0.5, 1.0):
+            if self._stop.wait(delay):
+                return None
+            try:
+                self.capture = self.reopen()
+                if self._stop.is_set():
+                    return None
+                ok, frame = self.capture.read()
+                if ok and frame is not None:
+                    self.reconnections += 1
+                    return frame
+            except (cv2.error, RuntimeError, OSError):
+                pass
+            self.capture.release()
+        raise RuntimeError("Sem quadros após três tentativas de reconexão.")
 
     def _read_loop(self) -> None:
         try:
             while not self._stop.is_set():
-                success, frame = self.capture.read()
-                timestamp_ns = time.monotonic_ns()
+                try:
+                    success, frame = self.capture.read()
+                except (cv2.error, OSError):
+                    success, frame = False, None
                 if not success or frame is None:
-                    if not self._stop.is_set():
-                        self.error = RuntimeError("O stream da câmera terminou.")
+                    frame = self._recover()
+                if self._stop.is_set():
                     return
-
+                timestamp_ns = time.monotonic_ns()
                 try:
                     self.frames.put_nowait((timestamp_ns, frame))
                 except queue.Full:
@@ -93,6 +117,8 @@ class _LatestFrameReader:
                     self.frames.put_nowait((timestamp_ns, frame))
         except Exception as error:  # noqa: BLE001 - forward worker errors to the UI
             self.error = error
+        finally:
+            self.capture.release()
 
 
 class VideoReader:
@@ -104,28 +130,61 @@ class VideoReader:
         if not math.isfinite(self.fps) or not 0 < self.fps <= 1000:
             raise ValueError("FPS inválido no vídeo de entrada.")
         self.index = 0
+        self.origin = 0
 
     def next_frame(self):
         ok, frame = self.capture.read()
         if not ok or frame is None:
             return None
-        timestamp = round(self.index * 1e9 / self.fps)
+        timestamp = self.origin + round(self.index * 1e9 / self.fps)
         self.index += 1
         return timestamp, frame
 
 
-def open_reader(stack: ExitStack, source, reader_type=_LatestFrameReader):
-    capture = cv2.VideoCapture(source)
-    stack.callback(capture.release)
+def open_capture(source):
+    if (
+        isinstance(source, str)
+        and "://" in source
+        and cv2.videoio_registry.hasBackend(cv2.CAP_FFMPEG)
+    ):
+        # Timeouts are open-only parameters on the FFmpeg backend.
+        try:
+            capture = cv2.VideoCapture(
+                source,
+                cv2.CAP_FFMPEG,
+                [
+                    cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
+                    3500,
+                    cv2.CAP_PROP_READ_TIMEOUT_MSEC,
+                    2500,
+                ],
+            )
+        except TypeError:  # adapters implementing the single-argument API
+            capture = cv2.VideoCapture(source)
+    else:
+        capture = cv2.VideoCapture(source)
     if not capture.isOpened():
+        capture.release()
         raise RuntimeError(
             "Não foi possível abrir a câmera. Confira a fonte, o codec e as permissões."
         )
+    if not is_file(source):
+        capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    return capture
+
+
+def open_reader(stack: ExitStack, source, reader_type=_LatestFrameReader):
+    capture = open_capture(source)
     if is_file(source):
+        stack.callback(capture.release)
         return VideoReader(capture)
-    capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    reader = reader_type(capture)
-    reader.start()
+    try:
+        reader = reader_type(capture)
+        reader.reopen = lambda: open_capture(source)
+        reader.start()
+    except BaseException:
+        capture.release()
+        raise
     stack.callback(reader.stop)
     return reader
 

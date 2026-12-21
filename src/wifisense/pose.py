@@ -38,7 +38,7 @@ def encode_window(samples):
                 return None
         previous = t, channel
         n = sum(k.startswith("amplitude_") for k in features)
-        if n < 2:
+        if n < 2 or any(f"amplitude_{i}" not in features for i in range(n)):
             return None
         values = [features[f"amplitude_{i}"] for i in range(n)]
         amp = np.interp(np.linspace(0, n - 1, BINS), np.arange(n), values)

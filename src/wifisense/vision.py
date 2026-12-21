@@ -188,6 +188,21 @@ class PoseCamera:
         self.pose_landmarker.close()
 
 
+class PoseOnly:
+    """Skip SegFormer entirely. No synthetic labels go into training data."""
+
+    def __init__(self):
+        self.pose = PoseCamera()
+
+    def analyze(self, frame_bgr, timestamp_ms=None):
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        poses = self.pose.detect(rgb, timestamp_ms)
+        return SceneAnalysis(np.zeros(rgb.shape[:2], np.uint8), 0.0, [], poses, None)
+
+    def close(self):
+        self.pose.close()
+
+
 class SceneSegmenter:
     def __init__(
         self,
@@ -359,7 +374,9 @@ def draw_skeletons(annotated, skeletons, color):
             cv2.circle(annotated, coordinate, 3, color, -1)
 
 
-def draw_analysis(frame_bgr: np.ndarray, analysis: SceneAnalysis) -> np.ndarray:
+def draw_analysis(
+    frame_bgr: np.ndarray, analysis: SceneAnalysis, *, pose_only=False
+) -> np.ndarray:
     wall_layer = np.zeros_like(frame_bgr)
     wall_layer[analysis.wall_mask > 0] = (220, 40, 180)
     annotated = cv2.addWeighted(frame_bgr, 0.78, wall_layer, 0.22, 0)
@@ -386,7 +403,9 @@ def draw_analysis(frame_bgr: np.ndarray, analysis: SceneAnalysis) -> np.ndarray:
     scene_text = (
         f"Parede: {analysis.wall_fraction:.0%} | pontos: {len(analysis.points)}"
     )
-    if analysis.segmentation_age_ms is None:
+    if pose_only:
+        scene_text = "Somente pose"
+    elif analysis.segmentation_age_ms is None:
         scene_text = "Cena pendente"
     elif analysis.segmentation_age_ms:
         scene_text += f" | cena {analysis.segmentation_age_ms} ms"

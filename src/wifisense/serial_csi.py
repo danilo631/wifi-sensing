@@ -3,15 +3,13 @@ import json
 import math
 import threading
 import time
-from collections import deque
 from pathlib import Path
 
 import serial
 from serial import SerialException
 
-from .csi import CsiSample
 from .esp import esp_line
-from .motion import MotionDetector
+from .signal_buffer import SignalBuffer
 
 
 def serial_lines(connection):
@@ -43,22 +41,17 @@ def serial_lines(connection):
             yield b""
 
 
-class SerialCsiLogger:
+class SerialCsiLogger(SignalBuffer):
     def __init__(self, port: str, output_path: str | Path, baudrate: int = 921600):
+        super().__init__()
         self.port_name = port
         self.output_path = Path(output_path)
         self.baudrate = baudrate
-        self.sample_count = 0
         self.dropped_count = 0
         self.invalid_count = 0
         self.last_invalid_error: str | None = None
         self.error: Exception | None = None
         self._stop = threading.Event()
-        self._motion = MotionDetector()
-        self._samples_lock = threading.Lock()
-        self._recent_samples: deque[tuple[int, dict[str, float], str]] = deque(
-            maxlen=256
-        )
         self._esp_clock_offset_ns: int | None = None
         self._last_esp_timestamp_us: int | None = None
         self._thread: threading.Thread | None = None
@@ -92,49 +85,6 @@ class SerialCsiLogger:
                 f"Falha ao ler CSI da porta {self.port_name}."
             ) from self.error
 
-    def nearest_sample(
-        self,
-        timestamp_ns: int,
-        tolerance_ns: int,
-    ) -> tuple[dict[str, float], int] | None:
-        if tolerance_ns < 0:
-            raise ValueError("A tolerância de CSI não pode ser negativa.")
-        with self._samples_lock:
-            samples = tuple(self._recent_samples)
-        if not samples:
-            return None
-        sample_timestamp_ns, features, _ = min(
-            samples,
-            key=lambda sample: abs(sample[0] - timestamp_ns),
-        )
-        delta_ns = abs(sample_timestamp_ns - timestamp_ns)
-        if delta_ns > tolerance_ns:
-            return None
-        return features, delta_ns
-
-    def _remember_sample(self, timestamp_ns: int, features: dict[str, float]) -> None:
-        state = "sem_sinal"
-        if "amplitude_1" in features:
-            state = self._motion.update(CsiSample(timestamp_ns, features)).state
-        with self._samples_lock:
-            self._recent_samples.append((timestamp_ns, features, state))
-
-    def recent_window(self, timestamp_ns, tolerance_ns, size):
-        """Only packets already captured at frame time can supervise a pose."""
-        with self._samples_lock:
-            window = []
-            for t, features, state in reversed(self._recent_samples):
-                if t > timestamp_ns:
-                    continue
-                if not window and timestamp_ns - t > tolerance_ns:
-                    return [], None
-                if not window:
-                    motion = state
-                window.append((t, features))
-                if len(window) == size:
-                    break
-        return (window[::-1], motion) if window else ([], None)
-
     def _map_esp_timestamp(
         self, esp_timestamp_us: int, host_received_ns: int, *, radio=False
     ) -> int:
@@ -150,9 +100,7 @@ class SerialCsiLogger:
                 self._esp_clock_offset_ns += (1 << 32) * 1000
             else:
                 self._esp_clock_offset_ns = None
-                self._motion = MotionDetector()
-                with self._samples_lock:
-                    self._recent_samples.clear()
+                self._reset_signal()
         if self._esp_clock_offset_ns is None:
             self._esp_clock_offset_ns = host_received_ns - esp_timestamp_us * 1_000
         self._last_esp_timestamp_us = esp_timestamp_us
