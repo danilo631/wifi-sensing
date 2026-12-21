@@ -175,7 +175,9 @@ def _signal_panel(image, signal: Signal | None, scale):
         for i, value in enumerate(values):
             x = 6 + i * (width - 12) // n
             y = base - round(height * 0.36 * max(0.0, value) / peak)
-            cv2.line(panel, (x, base), (x, y), GREEN, max(1, (width - 12) // n - 1))
+            right = max(x, 6 + (i + 1) * (width - 12) // n - 2)
+            if value > 0:
+                cv2.rectangle(panel, (x, y), (right, base), GREEN, -1)
     state = signal.motion.state
     if signal.rhythm and signal.rhythm.cycles_per_min is not None:
         state += f"   {signal.rhythm.cycles_per_min:.0f} ciclos/min"

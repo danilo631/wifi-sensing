@@ -4,26 +4,37 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-import cv2
 from serial.tools import list_ports
 
+from wifisense.camera import camera_source, open_capture
+from wifisense.display import View
 from wifisense.pipeline import FrameTiming, run_camera
 from wifisense.pose import DEFAULT_MODEL, ROLES, train_pose
 from wifisense.train import CsiPrediction, train_csi_model
+from wifisense.widgets import VIEWS_PT, WallPicker, preview_image, setup_style
 
 
 class SensingApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("WiFi Sensing — captura e treino local")
-        self.root.geometry("1060x830")
-        self.root.minsize(800, 600)
+        self.root.geometry("1190x760")
+        self.root.minsize(910, 620)
 
         self.camera_url = tk.StringVar(value="0")
         self.reference = tk.StringVar()
         self.box = tk.StringVar(value="0.15,0.15,0.85,0.9")
         self.mirror = tk.BooleanVar()
         self.low_latency = tk.BooleanVar()
+        self.pose_only = tk.BooleanVar()
+        self.occlusion = tk.BooleanVar()
+        self.rhythm = tk.BooleanVar()
+        self.csi_csv = tk.StringVar()
+        self.video_start = tk.StringVar()
+        self.view_name = tk.StringVar(value="Câmera")
+        self.angle = tk.DoubleVar(value=25)
+        self._view = View("camera")
+        self._wall_thread = None
         self._timing: FrameTiming | None = None
         self.pose_mode = tk.StringVar(value="Normal")
         self.serial_port = tk.StringVar()
@@ -50,129 +61,262 @@ class SensingApp:
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self.root.after(16, self._poll_queues)
 
-    def _build_ui(self) -> None:
-        container = ttk.Frame(self.root, padding=12)
+    def _build_ui(self):
+        setup_style(self.root)
+        container = ttk.Frame(self.root, padding=16)
         container.pack(fill=tk.BOTH, expand=True)
         container.columnconfigure(1, weight=1)
-        container.rowconfigure(6, weight=1)
-
-        for row, title, variable in (
-            (0, "Câmera principal", self.camera_url),
-            (1, "Câmera 2 (opcional)", self.reference),
-        ):
-            ttk.Label(container, text=title).grid(row=row, column=0, sticky="w")
-            ttk.Combobox(
-                container, textvariable=variable, values=("", "0", "1", "2", "3")
-            ).grid(row=row, column=1, columnspan=2, sticky="ew", pady=3)
-            ttk.Button(
-                container,
-                text="Vídeo…",
-                command=lambda v=variable: self._choose_video(v),
-            ).grid(row=row, column=3, padx=6)
-        ttk.Label(container, text="ESP32 serial").grid(row=2, column=0, sticky="w")
-        self.port_box = ttk.Combobox(
-            container,
-            textvariable=self.serial_port,
-            values=self._available_ports(),
-            width=14,
+        container.rowconfigure(1, weight=1)
+        header = ttk.Frame(container)
+        header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 14))
+        ttk.Label(header, text="WiFi Sensing", style="Heading.TLabel").pack(
+            side=tk.LEFT
         )
-        self.port_box.grid(row=2, column=1, sticky="w", pady=4)
-        ttk.Button(
-            container, text="Atualizar portas", command=self._refresh_ports
-        ).grid(row=2, column=2, sticky="w", padx=8)
-        ttk.Combobox(
-            container,
-            textvariable=self.baudrate,
-            values=("115200", "230400", "460800", "921600"),
-            state="readonly",
-            width=10,
-        ).grid(row=2, column=3, sticky="w")
-        ttk.Label(container, text="Sessão").grid(row=3, column=0, sticky="w")
-        ttk.Entry(container, textvariable=self.session_label, width=28).grid(
-            row=3, column=1, sticky="w"
+        ttk.Label(header, text="  /   Captura local", style="Note.TLabel").pack(
+            side=tk.LEFT
         )
-        ttk.Combobox(
-            container,
-            textvariable=self.pose_mode,
-            state="readonly",
-            values=("Normal", "Projetar via CSI", *ROLES),
-            width=21,
-        ).grid(row=3, column=2, sticky="w", padx=8)
-        ttk.Label(container, text="Parede (auto ou x1,y1,x2,y2)").grid(
-            row=4, column=0, sticky="w"
+        self.stop_button = ttk.Button(
+            header, text="Parar", command=self._stop_capture, state=tk.DISABLED
         )
-        ttk.Entry(container, textvariable=self.box, width=28).grid(
-            row=4, column=1, sticky="w", pady=4
-        )
-        ttk.Checkbutton(container, text="Espelhar projeção", variable=self.mirror).grid(
-            row=4, column=2, sticky="w"
-        )
-
-        ttk.Checkbutton(
-            container, text="Baixa latência", variable=self.low_latency
-        ).grid(row=4, column=3, sticky="w")
-
-        controls = ttk.Frame(container)
-        controls.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(8, 4))
+        self.stop_button.pack(side=tk.RIGHT)
         self.start_button = ttk.Button(
-            controls,
+            header,
             text="Iniciar captura",
             command=self._start_capture,
+            style="Start.TButton",
         )
-        self.start_button.pack(side=tk.LEFT, padx=(0, 8))
-        self.stop_button = ttk.Button(
-            controls,
-            text="Parar",
-            command=self._stop_capture,
-            state=tk.DISABLED,
-        )
-        self.stop_button.pack(side=tk.LEFT)
-        ttk.Label(controls, textvariable=self.capture_stats).pack(side=tk.RIGHT, padx=8)
+        self.start_button.pack(side=tk.RIGHT, padx=8)
 
-        self.preview = ttk.Label(
-            container,
-            text="A prévia semântica aparecerá aqui.\n"
-            "A segmentação é por câmera, não um mapa 3D/SLAM.",
-            anchor=tk.CENTER,
-            relief=tk.SUNKEN,
+        tabs = ttk.Notebook(container, width=337)
+        tabs.grid(row=1, column=0, sticky="nsew", padx=(0, 16))
+        sources, signal, wall, training = [
+            ttk.Frame(tabs, padding=(4, 10)) for _ in range(4)
+        ]
+        for page, title in zip(
+            (sources, signal, wall, training), ("Fontes", "CSI", "Projeção", "Treino")
+        ):
+            tabs.add(page, text=title)
+
+        def field(page, title, variable, values=None, button=None, state="normal"):
+            ttk.Label(page, text=title, style="Note.TLabel").pack(
+                anchor="w", pady=(9, 4)
+            )
+            row = ttk.Frame(page)
+            row.pack(fill=tk.X)
+            if button:
+                ttk.Button(row, text=button[0], command=button[1]).pack(
+                    side=tk.RIGHT, padx=(6, 0)
+                )
+            if values is None:
+                box = ttk.Entry(row, textvariable=variable, width=12)
+            else:
+                box = ttk.Combobox(
+                    row, textvariable=variable, values=values, width=12, state=state
+                )
+            box.pack(side=tk.LEFT, expand=True, fill=tk.X)
+            return box
+
+        def note(page, text):
+            ttk.Label(page, text=text, wraplength=298, style="Note.TLabel").pack(
+                anchor="w", pady=(12, 6)
+            )
+
+        def option(page, title, var):
+            ttk.Checkbutton(page, text=title, variable=var).pack(
+                anchor="w", pady=(9, 0)
+            )
+
+        for title, variable in (
+            ("Câmera principal", self.camera_url),
+            ("Câmera 2  ·  opcional", self.reference),
+        ):
+            field(
+                sources,
+                title,
+                variable,
+                ("", "0", "1", "2", "3"),
+                ("Vídeo...", lambda v=variable: self._choose_video(v)),
+            )
+        note(
+            sources,
+            "Use um índice USB, /dev/video, endereço HTTP(S) ou RTSP(S), ou vídeos locais de início simultâneo.",
         )
-        self.preview.grid(
-            row=6,
-            column=0,
-            columnspan=4,
-            sticky="nsew",
-            pady=6,
+        field(sources, "Nome da sessão", self.session_label)
+        option(sources, "Baixa latência ao vivo", self.low_latency)
+        option(sources, "Só pose, sem segmentação", self.pose_only)
+        note(
+            sources,
+            "Só pose reduz o processamento. Para projetar nesse modo, marque a parede na aba Projeção.",
         )
 
-        ttk.Label(container, textvariable=self.status, wraplength=950).grid(
-            row=7, column=0, columnspan=4, sticky="w", pady=4
+        self.port_box = field(
+            signal,
+            "Porta serial do ESP32",
+            self.serial_port,
+            ("", *self._available_ports()),
+            ("Atualizar", self._refresh_ports),
         )
-        ttk.Label(container, textvariable=self.prediction_stats, wraplength=950).grid(
-            row=8, column=0, columnspan=4, sticky="w", pady=4
+        field(
+            signal,
+            "Velocidade da serial",
+            self.baudrate,
+            ("115200", "230400", "460800", "921600"),
+            state="readonly",
+        )
+        field(
+            signal,
+            "CSV de replay  ·  apenas com vídeo",
+            self.csi_csv,
+            button=("Abrir...", self._choose_csv),
+        )
+        field(signal, "Início do vídeo em ns  ·  opcional", self.video_start)
+        option(signal, "Analisar oscilações do CSI", self.rhythm)
+        note(
+            signal,
+            "Use serial ao vivo ou CSV com vídeo. Para iniciar o replay no primeiro pacote, deixe o tempo em branco. A frequência se refere ao sinal.",
         )
 
-        training = ttk.LabelFrame(container, text="Rede neural Wi-Fi local", padding=8)
-        training.grid(row=9, column=0, columnspan=4, sticky="ew", pady=(8, 0))
-        training.columnconfigure(0, weight=1)
-        ttk.Label(
+        field(wall, "Parede  ·  auto, retângulo ou quatro cantos", self.box)
+        self.pick_button = ttk.Button(
+            wall, text="Marcar parede na imagem", command=self._pick_wall
+        )
+        self.pick_button.pack(fill=tk.X, pady=(8, 0))
+        option(wall, "Espelhar projeção", self.mirror)
+        option(wall, "Projetar só sem detecção na principal", self.occlusion)
+        field(
+            wall,
+            "Modo da sessão",
+            self.pose_mode,
+            ("Normal", "Projetar via CSI", *ROLES),
+            state="readonly",
+        )
+        note(
+            wall,
+            "Para projetar a câmera 2, use Normal. A estimativa via CSI exige um modelo aprovado, área marcada ou automática e câmera 2 vazia.",
+        )
+        note(
+            wall,
+            "Em treino, escolha a modalidade de coleta. Uma projeção é uma sobreposição 2D na imagem.",
+        )
+
+        note(
             training,
-            text="Verde · câmera principal     Ciano · câmera 2     Laranja · pose CSI experimental. "
-            "Para treinar pose, grave as quatro modalidades com o ESP32 e visão da área de referência.",
-            wraplength=490,
-        ).grid(row=0, column=0, sticky="w")
+            "O treino local usa as sessões em runs/. Selecione os tipos de coleta na aba Projeção antes de gravar.",
+        )
         self.train_button = ttk.Button(
-            training,
-            text="Treinar cena",
-            command=self._start_training,
+            training, text="Treinar cena", command=self._start_training
         )
-        self.train_button.grid(row=0, column=1, padx=(12, 0))
+        self.train_button.pack(fill=tk.X, pady=8)
         self.pose_button = ttk.Button(
             training, text="Treinar pose", command=lambda: self._start_training(True)
         )
-        self.pose_button.grid(row=0, column=2, padx=(8, 0))
-        ttk.Label(training, textvariable=self.training_status, wraplength=950).grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(6, 0)
+        self.pose_button.pack(fill=tk.X)
+        ttk.Label(
+            training,
+            textvariable=self.training_status,
+            wraplength=295,
+            style="Accent.TLabel",
+        ).pack(anchor="w", pady=16)
+
+        monitor = ttk.Frame(container)
+        monitor.grid(row=1, column=1, sticky="nsew")
+        monitor.columnconfigure(0, weight=1)
+        monitor.rowconfigure(1, weight=1)
+        controls = ttk.Frame(monitor)
+        controls.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        ttk.Combobox(
+            controls,
+            values=tuple(VIEWS_PT),
+            textvariable=self.view_name,
+            state="readonly",
+            width=12,
+        ).pack(side=tk.LEFT)
+        ttk.Label(controls, text="Giro da sala", style="Note.TLabel").pack(
+            side=tk.LEFT, padx=(16, 6)
         )
+        ttk.Scale(controls, from_=-180, to=180, variable=self.angle, length=145).pack(
+            side=tk.LEFT
+        )
+        self.degrees = ttk.Label(controls, text="25°", width=6, style="Accent.TLabel")
+        self.degrees.pack(side=tk.LEFT, padx=6)
+        for var in (self.view_name, self.angle):
+            var.trace_add("write", self._change_view)
+        self.stage = tk.Frame(monitor, bg="#070e14")
+        self.stage.grid(row=1, column=0, sticky="nsew")
+        self.preview = tk.Label(
+            self.stage,
+            background="#070e14",
+            foreground="#aabfcc",
+            text="Aguardando captura\n\nSelecione as fontes e clique em Iniciar captura.",
+        )
+        self.preview.place(relwidth=1, relheight=1)
+        for i, (var, style) in enumerate(
+            (
+                (self.capture_stats, "Accent.TLabel"),
+                (self.prediction_stats, "Note.TLabel"),
+            ),
+            3,
+        ):
+            ttk.Label(monitor, textvariable=var, style=style, wraplength=520).grid(
+                row=i, column=0, sticky="w", pady=(8, 0)
+            )
+        ttk.Label(
+            monitor,
+            text="Verde   câmera 1      ·      Ciano   câmera 2      ·      Laranja   CSI experimental",
+            style="Note.TLabel",
+            wraplength=520,
+        ).grid(row=2, column=0, sticky="w", pady=(10, 0))
+        ttk.Label(container, textvariable=self.status, wraplength=880).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(14, 0)
+        )
+
+    def _change_view(self, *args):
+        # Publish an immutable snapshot. Worker threads never read Tcl variables.
+        self._view = View(VIEWS_PT[self.view_name.get()], round(self.angle.get()))
+        self.degrees.configure(text=f"{self._view.angle}°")
+
+    def _choose_csv(self):
+        path = filedialog.askopenfilename(
+            title="Selecionar CSI", filetypes=[("CSI", "*.csv"), ("Todos", "*")]
+        )
+        if path:
+            self.csi_csv.set(path)
+            self.serial_port.set("")
+
+    def _busy(self, busy):
+        state = tk.DISABLED if busy else tk.NORMAL
+        for button in (
+            self.pick_button,
+            self.train_button,
+            self.pose_button,
+            self.start_button,
+        ):
+            button.configure(state=state)
+
+    def _pick_wall(self):
+        self._busy(True)
+        source = self.camera_url.get()
+        self.status.set("Abrindo um quadro da câmera principal...")
+
+        def read():
+            try:
+                camera = open_capture(camera_source(source))
+                try:
+                    ok, frame = camera.read()
+                    if not ok or frame is None:
+                        raise ValueError(
+                            "A câmera não forneceu imagem para calibração."
+                        )
+                finally:
+                    camera.release()
+                self._events.put(("wall", frame))
+            except Exception as exc:  # noqa: BLE001 - forward to Tk
+                self._events.put(("wall_error", str(exc)))
+
+        self._wall_thread = threading.Thread(
+            target=read, name="wall-calibration", daemon=True
+        )
+        self._wall_thread.start()
 
     @staticmethod
     def _available_ports() -> list[str]:
@@ -185,8 +329,8 @@ class SensingApp:
 
     def _refresh_ports(self) -> None:
         ports = self._available_ports()
-        self.port_box.configure(values=ports)
-        if ports and self.serial_port.get() not in ports:
+        self.port_box.configure(values=("", *ports))
+        if ports and not self.csi_csv.get() and self.serial_port.get() not in ports:
             self.serial_port.set(ports[0])
 
     def _start_capture(self) -> None:
@@ -196,7 +340,23 @@ class SensingApp:
         session_label = self.session_label.get().strip()
         reference = self.reference.get().strip() or None
         mode = self.pose_mode.get()
+        self._timing = None
+        try:
+            origin = (
+                int(self.video_start.get()) if self.video_start.get().strip() else None
+            )
+        except ValueError:
+            messagebox.showerror(
+                "Tempo inválido", "Use um número inteiro de nanossegundos."
+            )
+            return
         settings = {
+            "get_view": lambda: self._view,
+            "pose_only": self.pose_only.get(),
+            "on_occlusion": self.occlusion.get(),
+            "rhythm": self.rhythm.get(),
+            "csi_csv": self.csi_csv.get().strip() or None,
+            "video_start_ns": origin,
             "reference_camera": reference,
             "baudrate": int(self.baudrate.get()),
             "projection_box": (self.box.get().strip() or None)
@@ -214,17 +374,15 @@ class SensingApp:
 
         self._stop_event = threading.Event()
         serial_port = self.serial_port.get().strip() or None
-        self._using_serial = bool(serial_port)
+        self._busy(True)
+        self._using_signal = bool(serial_port or settings["csi_csv"])
         self._capture_thread = threading.Thread(
             target=self._capture_worker,
             args=(camera_url, serial_port, session_label, self._stop_event, settings),
             name="wifi-sensing-capture",
             daemon=True,
         )
-        self.start_button.configure(state=tk.DISABLED)
         self.stop_button.configure(state=tk.NORMAL)
-        self.train_button.configure(state=tk.DISABLED)
-        self.pose_button.configure(state=tk.DISABLED)
         self.status.set("Carregando modelo visual e conectando aos sensores...")
         self.capture_stats.set("Quadros: 0 | CSI: 0")
         self._capture_thread.start()
@@ -287,19 +445,9 @@ class SensingApp:
 
     def _show_frame(self, item) -> None:
         frame, frame_count, csi_count, csi_delta_ms, prediction, timing = item
-        height, width = frame.shape[:2]
-        scale = min(960 / width, 480 / height, 1.0)
-        if scale < 1:
-            frame = cv2.resize(
-                frame,
-                (round(width * scale), round(height * scale)),
-                interpolation=cv2.INTER_AREA,
-            )
-        # Tk accepts binary PPM directly. Avoid PNG compression and base64 on the UI thread.
-        height, width = frame.shape[:2]
-        header = f"P6\n{width} {height}\n255\n".encode("ascii")
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        self._photo = tk.PhotoImage(data=header + rgb.tobytes(), format="PPM")
+        self._photo = preview_image(
+            frame, self.stage.winfo_width(), self.stage.winfo_height()
+        )
         self.preview.configure(image=self._photo, text="")
         stats = f"Quadros: {frame_count} | CSI: {csi_count}"
         if timing:
@@ -307,14 +455,16 @@ class SensingApp:
                 stats += f" | Análise: {timing.processing_ms:.0f} ms"
             else:
                 stats += f" | Latência: {timing.latency_ms:.0f} ms | Pulados: {timing.skipped_frames}"
+            if timing.reconnections:
+                stats += f" | Reconexões: {timing.reconnections}"
         self.capture_stats.set(stats)
         if self.status.get() == "Carregando modelo visual e conectando aos sensores...":
             self.status.set(
                 "Captura em andamento. Use Parar para finalizar os arquivos."
             )
-        if not self._using_serial:
+        if not self._using_signal:
             self.prediction_stats.set(
-                "Somente vídeo. Para combinar Wi-Fi, selecione a porta serial do ESP32."
+                "Somente vídeo. Para combinar Wi-Fi, escolha serial ou CSV na aba CSI."
             )
         elif prediction is None:
             if csi_delta_ms is None:
@@ -342,9 +492,7 @@ class SensingApp:
                 "Pare a captura antes de iniciar o treino.",
             )
             return
-        self.start_button.configure(state=tk.DISABLED)
-        self.train_button.configure(state=tk.DISABLED)
-        self.pose_button.configure(state=tk.DISABLED)
+        self._busy(True)
         self.training_status.set("Lendo sessões e treinando em CPU/GPU local...")
         self._train_thread = threading.Thread(
             target=self._training_worker,
@@ -373,16 +521,24 @@ class SensingApp:
         try:
             while True:
                 event, payload = self._events.get_nowait()
-                if event == "capture_done":
+                self._busy(False)
+                if event in ("wall", "wall_error"):
+                    self._wall_thread = None
+                    if not self._close_pending:
+                        if event == "wall":
+                            self.status.set(
+                                "Ajuste os quatro cantos e inicie a captura."
+                            )
+                            WallPicker(self.root, payload, self.box)
+                        else:
+                            self.status.set(payload)
+                elif event == "capture_done":
                     self._capture_finished(f"Captura salva em {payload}")
                 elif event == "capture_error":
                     self._capture_finished(f"Captura falhou: {payload}")
                     messagebox.showerror("Falha na captura", payload)
                 elif event == "pose_done":
                     self.training_status.set(payload)
-                    self.train_button.configure(state=tk.NORMAL)
-                    self.pose_button.configure(state=tk.NORMAL)
-                    self.start_button.configure(state=tk.NORMAL)
                 elif event == "training_done":
                     report = payload
                     self.training_status.set(
@@ -393,20 +549,15 @@ class SensingApp:
                         f"parede={report.wall_accuracy:.1%} "
                         f"(balanceada={report.wall_balanced_accuracy:.1%})."
                     )
-                    self.train_button.configure(state=tk.NORMAL)
-                    self.pose_button.configure(state=tk.NORMAL)
-                    self.start_button.configure(state=tk.NORMAL)
                 elif event == "training_error":
                     self.training_status.set(f"Treino não concluído: {payload}")
-                    self.train_button.configure(state=tk.NORMAL)
-                    self.pose_button.configure(state=tk.NORMAL)
-                    self.start_button.configure(state=tk.NORMAL)
                     messagebox.showwarning("Dados insuficientes", payload)
         except queue.Empty:
             pass
 
         if (
             self._close_pending
+            and self._wall_thread is None
             and not (
                 self._capture_thread is not None and self._capture_thread.is_alive()
             )
@@ -418,13 +569,12 @@ class SensingApp:
 
     def _capture_finished(self, message: str) -> None:
         self.status.set(message)
-        self.start_button.configure(state=tk.NORMAL)
         self.stop_button.configure(state=tk.DISABLED)
-        if self._train_thread is None or not self._train_thread.is_alive():
-            self.train_button.configure(state=tk.NORMAL)
-            self.pose_button.configure(state=tk.NORMAL)
 
     def _close(self) -> None:
+        if self._wall_thread is not None:
+            self._close_pending = True
+            return
         if self._capture_thread is not None and self._capture_thread.is_alive():
             self._close_pending = True
             self._stop_capture()
