@@ -365,6 +365,7 @@ class SensingApp:
             "mirror": self.mirror.get(),
             "low_latency": self.low_latency.get(),
             "on_timing": self._on_timing,
+            "on_stall": lambda: self._enqueue_frame(None),
             "pose_session": mode if mode in ROLES else "",
             "pose_model": DEFAULT_MODEL if mode == "Projetar via CSI" else None,
         }
@@ -385,6 +386,8 @@ class SensingApp:
         self.stop_button.configure(state=tk.NORMAL)
         self.status.set("Carregando modelo visual e conectando aos sensores...")
         self.capture_stats.set("Quadros: 0 | CSI: 0")
+        self.prediction_stats.set("")
+        self.preview.configure(image="", text="Aguardando o primeiro quadro...")
         self._capture_thread.start()
 
     def _capture_worker(
@@ -428,6 +431,9 @@ class SensingApp:
             prediction,
             self._timing,
         )
+        self._enqueue_frame(item)
+
+    def _enqueue_frame(self, item):
         try:
             self._frames.put_nowait(item)
         except queue.Full:
@@ -514,7 +520,15 @@ class SensingApp:
 
     def _poll_queues(self) -> None:
         try:
-            self._show_frame(self._frames.get_nowait())
+            item = self._frames.get_nowait()
+            if item is None:
+                self.preview.configure(
+                    image="", text="Aguardando sinal da câmera principal…"
+                )
+                self._photo = None
+                self.prediction_stats.set("Sem quadro disponível para sincronizar.")
+            else:
+                self._show_frame(item)
         except queue.Empty:
             pass
 

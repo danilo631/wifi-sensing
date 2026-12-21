@@ -74,17 +74,17 @@ def iter_csi_samples(path: str | Path) -> Iterator[CsiSample]:
                         f"{prefix}_{index}": float(value)
                         for index, value in enumerate(raw_values)
                     }
-                    if row.get("rssi") not in (None, ""):
-                        features["rssi"] = float(row["rssi"])
-                    for metadata in ("channel", "noise_floor"):
-                        if row.get(metadata) not in (None, ""):
-                            features[metadata] = float(row[metadata])
                 else:
                     features = {
                         name: float(value)
                         for name, value in row.items()
                         if name not in metadata_columns and value not in (None, "")
                     }
+                # Preserve link metadata for both column and JSON recordings.
+                if features:
+                    for metadata in ("rssi", "channel", "noise_floor"):
+                        if row.get(metadata) not in (None, ""):
+                            features[metadata] = float(row[metadata])
             except (TypeError, ValueError, json.JSONDecodeError) as error:
                 raise ValueError(
                     f"Timestamp ou feature inválida na linha {row_number}."

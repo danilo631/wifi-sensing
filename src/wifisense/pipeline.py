@@ -151,6 +151,7 @@ def run_camera(
     get_view: Callable[[], View] | None = None,
     baudrate: int = 921600,
     on_timing: Callable[[FrameTiming], None] | None = None,
+    on_stall: Callable[[], None] | None = None,
 ) -> Path:
     current_view = View(view, angle)
     source = camera_source(camera_url)
@@ -176,10 +177,12 @@ def run_camera(
     if rhythm and not has_signal:
         raise ValueError("A análise de oscilações requer CSI serial ou CSV.")
     if pose_session and (pose_session not in ROLES or not has_signal or pose_model):
-        raise ValueError("Sessão de pose requer ESP32 e captura sem modelo de pose.")
+        raise ValueError(
+            "Sessão de pose requer ESP32 ou CSV e captura sem modelo de pose."
+        )
     if pose_model and (not has_signal or secondary is not None or not projection_box):
         raise ValueError(
-            "Inferência de pose requer ESP32, área de projeção e câmera principal apenas."
+            "Inferência de pose requer CSI do ESP32 ou CSV, área de projeção e câmera principal apenas."
         )
     if projection_box and secondary is None and not pose_model:
         raise ValueError("A projeção requer câmera de referência ou modelo de pose.")
@@ -265,6 +268,8 @@ def run_camera(
             rhythm,
         )
         with Recorder(output_dir, output_fps, session_label) as recorder:
+            last_frame = time.monotonic()
+            warned = False
             while True:
                 if stop_event is not None and stop_event.is_set():
                     break
@@ -280,7 +285,21 @@ def run_camera(
                         break
                     if stop_event is not None and stop_event.is_set():
                         break
+                    if not warned and time.monotonic() - last_frame >= 1:
+                        warned = True
+                        if on_stall is not None:
+                            on_stall()
+                        if show_window:
+                            blank = np.zeros((360, 640, 3), np.uint8)
+                            cv2.imshow(
+                                "WiFi Sensing - camera",
+                                draw_status(blank, "Aguardando camera..."),
+                            )
+                    if show_window and cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                        break
                     continue
+                last_frame = time.monotonic()
+                warned = False
                 started = time.monotonic_ns()
                 timestamp_ns, frame = frame_item
                 skipped = getattr(frame_reader, "skipped_frames", 0)
@@ -334,7 +353,7 @@ def run_camera(
         if not frame_count and isinstance(frame_reader, VideoReader):
             raise ValueError("O vídeo não forneceu nenhum quadro.")
 
-    if signal is not None and signal.sample_count:
+    if signal is not None and (signal.sample_count or replay is not None):
         count = synchronize_observations(
             observations_path,
             csi_csv or output_dir / "csi.csv",

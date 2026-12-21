@@ -134,3 +134,17 @@ def test_replay_file_pair_and_pose_only(tmp_path, monkeypatch):
 def test_invalid_settings_are_rejected_before_opening_streams(opts):
     with pytest.raises(ValueError):
         pipeline.run_camera(0, **opts)
+
+
+def test_replay_column_metadata_retains_rssi_and_resets_on_channel_change(tmp_path):
+    path = tmp_path / "link.csv"
+    path.write_text(
+        "timestamp_ns,amplitude_0,amplitude_1,rssi,channel,noise_floor\n"
+        + "".join(f"{i},1,2,-58,{6 if i < 108 else 11},-90\n" for i in range(109))
+    )
+    with closing(CsiReplay(path)) as signal:
+        signal.advance(108)
+        before = signal.current(107, 0)
+        assert before.motion.state == "estavel"
+        assert before.sample.features["rssi"] == -58
+        assert signal.current(108, 0).motion.state == "calibrando"
