@@ -21,17 +21,17 @@ from wifisense.camera import (
     open_reader,
 )
 from wifisense.csi import synchronize_observations
+from wifisense.display import Display, View
 from wifisense.fusion import Fusion, wall_box
 from wifisense.pose import ROLES, PosePredictor
 from wifisense.recording import Recorder
 from wifisense.serial_csi import SerialCsiLogger
-from wifisense.signal_buffer import CsiReplay
+from wifisense.signal_buffer import CsiReplay, SignalBuffer
 from wifisense.train import CsiModelPredictor, CsiPrediction
 from wifisense.vision import (
     PoseCamera,
     PoseOnly,
     SceneSegmenter,
-    draw_analysis,
     draw_status,
 )
 
@@ -42,6 +42,81 @@ class FrameTiming:
     latency_ms: float | None
     skipped_frames: int
     reconnections: int = 0
+
+
+def _csi_status(delta, prediction, details):
+    if delta is None:
+        return "CSI sem amostra sincronizada"
+    status = f"CSI sincronizado | dt {delta:.1f} ms"
+    if prediction is not None:
+        wall = "sim" if prediction.wall_visible else "nao"
+        status += f" | {prediction.object_label} {prediction.object_confidence:.0%} | parede {wall}"
+    if details["motion"]:
+        status += " | " + details["motion"]
+    if details.get("rhythm_cpm"):
+        status += f" | sinal {details['rhythm_cpm']:.0f} ciclos/min"
+    return status
+
+
+@dataclass
+class FrameProcessor:
+    """Snapshot sensor data before dispatching vision work, then render once."""
+
+    segmenter: SceneSegmenter | PoseOnly
+    fusion: Fusion
+    signal: SignalBuffer | None
+    reference: ReferenceFrames | None
+    worker: ThreadPoolExecutor | None
+    predictor: CsiModelPredictor | None
+    display: Display
+    rhythm: bool
+
+    def process(self, timestamp, frame, view):
+        tolerance = self.fusion.tolerance
+        match = self.reference.match(timestamp, tolerance) if self.reference else None
+        job = (
+            self.worker.submit(self.fusion.detect_reference, match)
+            if self.worker and match is not None
+            else None
+        )
+        snapshot = self.fusion.snapshot(timestamp, match)
+        current = None
+        matched = None
+        if self.signal is not None:
+            matched = self.signal.nearest_sample(timestamp, tolerance)
+            if self.rhythm or view.mode != "classic":
+                current = self.signal.current(timestamp, tolerance)
+        analysis = self.segmenter.analyze(frame, timestamp_ms=timestamp // 1_000_000)
+        projected = self.fusion.resolve(
+            timestamp,
+            analysis,
+            match,
+            snapshot,
+            reference_poses=job.result() if job is not None else (),
+        )
+        details = projected.details
+        prediction, delta = None, None
+        if matched is not None:
+            features, delta_ns = matched
+            delta = delta_ns / 1_000_000
+            if self.predictor is not None:
+                prediction = self.predictor.predict(features)
+        if current and current.rhythm:
+            cycles = current.rhythm.cycles_per_min
+            details["rhythm_state"] = current.rhythm.state
+            details["rhythm_cpm"] = cycles if cycles is not None else ""
+        image = self.display.render(
+            frame,
+            timestamp,
+            analysis,
+            projected,
+            view,
+            current,
+            self.signal is not None,
+        )
+        if self.signal is not None and view.mode == "classic":
+            image = draw_status(image, _csi_status(delta, prediction, details))
+        return image, analysis, details, delta, prediction
 
 
 def run_camera(
@@ -70,9 +145,14 @@ def run_camera(
     csi_csv: str | Path | None = None,
     video_start_ns: int | None = None,
     rhythm: bool = False,
+    view: str = "classic",
+    angle: int = 25,
+    on_occlusion: bool = False,
+    get_view: Callable[[], View] | None = None,
     baudrate: int = 921600,
     on_timing: Callable[[FrameTiming], None] | None = None,
 ) -> Path:
+    current_view = View(view, angle)
     source = camera_source(camera_url)
     secondary = (
         camera_source(reference_camera) if reference_camera is not None else None
@@ -174,6 +254,16 @@ def run_camera(
         fusion = Fusion(
             signal, ref_pose, pose_predictor, box, mirror, pose_session, tolerance
         )
+        processor = FrameProcessor(
+            segmenter,
+            fusion,
+            signal,
+            reference,
+            ref_worker,
+            csi_predictor,
+            Display(pose_only, on_occlusion),
+            rhythm,
+        )
         with Recorder(output_dir, output_fps, session_label) as recorder:
             while True:
                 if stop_event is not None and stop_event.is_set():
@@ -196,65 +286,11 @@ def run_camera(
                 skipped = getattr(frame_reader, "skipped_frames", 0)
                 if replay is not None:
                     replay.advance(timestamp_ns)
-                matched_sample = (
-                    signal.nearest_sample(
-                        timestamp_ns,
-                        tolerance,
-                    )
-                    if signal is not None
-                    else None
+                if get_view is not None:
+                    current_view = get_view()
+                annotated, analysis, details, csi_delta_ms, prediction = (
+                    processor.process(timestamp_ns, frame, current_view)
                 )
-                paired = reference.match(timestamp_ns, tolerance) if reference else None
-                ref_job = (
-                    ref_worker.submit(fusion.detect_reference, paired)
-                    if ref_worker is not None and paired is not None
-                    else None
-                )
-                current = signal.current(timestamp_ns, tolerance) if rhythm else None
-                snapshot = fusion.snapshot(timestamp_ns, paired)
-                analysis = segmenter.analyze(
-                    frame,
-                    timestamp_ms=timestamp_ns // 1_000_000,
-                )
-                annotated = draw_analysis(frame, analysis, pose_only=pose_only)
-                details = fusion.apply(
-                    annotated,
-                    timestamp_ns,
-                    analysis,
-                    paired,
-                    snapshot,
-                    reference_poses=ref_job.result() if ref_job is not None else (),
-                )
-                prediction = None
-                csi_delta_ms = None
-                if matched_sample is not None:
-                    features, delta_ns = matched_sample
-                    csi_delta_ms = delta_ns / 1_000_000
-                    if csi_predictor is not None:
-                        prediction = csi_predictor.predict(features)
-
-                if signal is not None:
-                    if csi_delta_ms is None:
-                        csi_status = "CSI sem amostra sincronizada"
-                    else:
-                        csi_status = f"CSI sincronizado | dt {csi_delta_ms:.1f} ms"
-                    if prediction is not None:
-                        wall_label = "sim" if prediction.wall_visible else "não"
-                        csi_status += (
-                            f" | {prediction.object_label} "
-                            f"{prediction.object_confidence:.0%}"
-                            f" | parede {wall_label}"
-                        )
-                    if details["motion"]:
-                        csi_status += " | " + details["motion"]
-                    if current and current.rhythm:
-                        cycles = current.rhythm.cycles_per_min
-                        details["rhythm_state"] = current.rhythm.state
-                        details["rhythm_cpm"] = cycles if cycles is not None else ""
-                        if cycles is not None:
-                            csi_status += f" | sinal {cycles:.0f} ciclos/min"
-                    annotated = draw_status(annotated, csi_status)
-
                 ready = time.monotonic_ns()
                 timing = FrameTiming(
                     round((ready - started) / 1e6, 3),
@@ -291,8 +327,10 @@ def run_camera(
 
                 if show_window:
                     cv2.imshow("WiFi Sensing - camera", annotated)
-                    if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (ord("q"), 27):
                         break
+                    current_view = current_view.key(key)
         if not frame_count and isinstance(frame_reader, VideoReader):
             raise ValueError("O vídeo não forneceu nenhum quadro.")
 

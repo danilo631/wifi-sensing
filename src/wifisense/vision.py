@@ -20,11 +20,20 @@ POSE_MODEL_URL = (
 POSE_MODEL_SHA256 = "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a"
 POSE_VISIBILITY_THRESHOLD = 0.5
 
-_POSE_CONNECTIONS = (
+POSE_CONNECTIONS = (
     (0, 2),
     (2, 7),
     (0, 5),
     (5, 8),
+    (9, 10),
+    (15, 17),
+    (15, 19),
+    (17, 19),
+    (15, 21),
+    (16, 18),
+    (16, 20),
+    (18, 20),
+    (16, 22),
     (11, 12),
     (11, 13),
     (13, 15),
@@ -83,6 +92,7 @@ class PoseKeypoint:
     x: float
     y: float
     visibility: float
+    z: float | None = None  # relative to hips, in units of image width
 
 
 @dataclass(frozen=True)
@@ -175,6 +185,7 @@ class PoseCamera:
                     x=min(1.0, max(0.0, float(landmark.x))),
                     y=min(1.0, max(0.0, float(landmark.y))),
                     visibility=float(landmark.visibility),
+                    z=float(landmark.z) if landmark.z is not None else None,
                 )
                 for index, landmark in enumerate(pose)
                 if float(landmark.visibility) >= POSE_VISIBILITY_THRESHOLD
@@ -360,7 +371,7 @@ def draw_skeletons(annotated, skeletons, color):
             )
             for index, keypoint in visible.items()
         }
-        for start, end in _POSE_CONNECTIONS:
+        for start, end in POSE_CONNECTIONS:
             if start in coordinates and end in coordinates:
                 cv2.line(
                     annotated,

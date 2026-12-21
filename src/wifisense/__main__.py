@@ -1,5 +1,6 @@
 import argparse
 
+from wifisense.display import VIEWS
 from wifisense.pipeline import run_camera
 from wifisense.pose import ROLES
 
@@ -39,7 +40,8 @@ def main() -> None:
         "--reference-camera", help="Segunda câmera ou vídeo com visão das pessoas"
     )
     parser.add_argument(
-        "--wall-box", help="auto ou x1,y1,x2,y2 em coordenadas normalizadas"
+        "--wall-box",
+        help="auto, x1,y1,x2,y2 ou quatro cantos em sentido horário de 0 a 1",
     )
     parser.add_argument(
         "--mirror", action="store_true", help="Inverter eixo horizontal da projeção"
@@ -69,6 +71,23 @@ def main() -> None:
     parser.add_argument(
         "--rhythm", action="store_true", help="Analisar oscilações do sinal CSI"
     )
+    parser.add_argument(
+        "--view",
+        choices=VIEWS,
+        default="classic",
+        help="Vista de saída. Teclas 1 a 4 alternam durante a sessão",
+    )
+    parser.add_argument(
+        "--angle",
+        type=int,
+        default=25,
+        help="Rotação da sala, de -180 a 180 graus (A/D)",
+    )
+    parser.add_argument(
+        "--on-occlusion",
+        action="store_true",
+        help="Exibir a projeção apenas quando a principal estiver sem pessoa detectada",
+    )
     args = parser.parse_args()
 
     try:
@@ -79,6 +98,9 @@ def main() -> None:
             csi_csv=args.csi_csv,
             video_start_ns=args.video_start_ns,
             rhythm=args.rhythm,
+            view=args.view,
+            angle=args.angle,
+            on_occlusion=args.on_occlusion,
             reference_camera=args.reference_camera,
             projection_box=args.wall_box,
             pose_session=args.pose_session or "",

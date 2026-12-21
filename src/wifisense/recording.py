@@ -51,6 +51,10 @@ class Recorder:
             "csi_source",
             "rhythm_state",
             "rhythm_cpm",
+            "view",
+            "view_angle",
+            "projection_visible",
+            "tracks_json",
         )
 
     def __enter__(self):
@@ -171,6 +175,7 @@ class Recorder:
                                 "x": round(p.x, 6),
                                 "y": round(p.y, 6),
                                 "visibility": round(p.visibility, 4),
+                                "z": round(p.z, 6) if p.z is not None else None,
                             }
                             for p in s.keypoints
                         ]

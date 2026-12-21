@@ -15,12 +15,36 @@ def wall_box(value):
     if value == "auto":
         return value
     try:
-        x, y, right, bottom = map(float, value.split(","))
-        if 0 <= x < right <= 1 and 0 <= y < bottom <= 1:
-            return x, y, right, bottom
+        coords = tuple(map(float, value.split(",")))
+        if all(0 <= c <= 1 for c in coords):
+            if len(coords) == 4 and coords[0] < coords[2] and coords[1] < coords[3]:
+                return coords
+            if len(coords) == 8:
+                points = np.float32(coords).reshape(4, 2)
+                # Clockwise in image coordinates. Reject crossed, concave and
+                # practically collinear selections before fitting a homography.
+                if (
+                    cv2.isContourConvex(points)
+                    and cv2.contourArea(points, oriented=True) > 0.001
+                ):
+                    return coords
     except ValueError:
         pass
-    raise ValueError("Área da parede inválida. Use x1,y1,x2,y2 de 0 a 1.")
+    raise ValueError(
+        "Área da parede inválida. Use x1,y1,x2,y2 ou quatro cantos em sentido horário de 0 a 1."
+    )
+
+
+def corners(box):
+    if len(box) == 8:
+        return np.float32(box).reshape(4, 2)
+    x, y, right, bottom = box
+    return np.float32([(x, y), (right, y), (right, bottom), (x, bottom)])
+
+
+def wall_outline(frame, box):
+    h, w = frame.shape[:2]
+    return np.rint(corners(box) * (w - 1, h - 1)).astype(np.int32)
 
 
 def detect_box(mask):
@@ -37,21 +61,22 @@ def detect_box(mask):
 
 
 def project(poses, box, mirror):
-    x, y, right, bottom = box
-    return tuple(
-        PoseSkeleton(
-            tuple(
-                PoseKeypoint(
-                    p.index,
-                    x + (1 - p.x if mirror else p.x) * (right - x),
-                    y + p.y * (bottom - y),
-                    p.visibility,
+    matrix = cv2.getPerspectiveTransform(corners((0, 0, 1, 1)), corners(box))
+    output = []
+    for pose in poses:
+        if not pose.keypoints:
+            continue
+        xy = np.float64([(1 - p.x if mirror else p.x, p.y) for p in pose.keypoints])
+        mapped = cv2.perspectiveTransform(xy[None], matrix)[0].clip(0, 1)
+        output.append(
+            PoseSkeleton(
+                tuple(
+                    PoseKeypoint(p.index, float(x), float(y), p.visibility)
+                    for p, (x, y) in zip(pose.keypoints, mapped)
                 )
-                for p in skeleton.keypoints
             )
         )
-        for skeleton in poses
-    )
+    return tuple(output)
 
 
 def serialize(poses):
@@ -59,6 +84,42 @@ def serialize(poses):
         [[asdict(point) for point in pose.keypoints] for pose in poses],
         separators=(",", ":"),
     )
+
+
+@dataclass(frozen=True)
+class Projection:
+    source: str
+    poses: tuple[PoseSkeleton, ...]
+    box: tuple | None
+    mask: np.ndarray | None
+    reference_time: int | None
+    score: float | None
+    details: dict
+    originals: tuple[PoseSkeleton, ...] = ()
+    aspect: float = 1.0
+
+    def draw(self, frame):
+        if self.box:
+            Fusion.draw_projection(
+                frame,
+                self.source,
+                self.poses,
+                self.reference_time,
+                self.score,
+                self.box,
+                self.mask,
+            )
+        elif self.source:
+            cv2.putText(
+                frame,
+                "Sem parede para projetar",
+                (12, 52),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
 
 
 @dataclass
@@ -95,6 +156,13 @@ class Fusion:
     def apply(
         self, frame, timestamp, analysis, match, snapshot, *, reference_poses=None
     ):
+        projection = self.resolve(
+            timestamp, analysis, match, snapshot, reference_poses=reference_poses
+        )
+        projection.draw(frame)
+        return projection.details
+
+    def resolve(self, timestamp, analysis, match, snapshot, *, reference_poses=None):
         source = "camera2" if self.detector else "wifi" if self.model else ""
         ref_t = match[0] if match is not None else None
         ref_poses = (
@@ -136,20 +204,11 @@ class Fusion:
                     )
                     for pose in projected
                 ]
+                poses = tuple(
+                    raw for raw, visible in zip(poses, clipped) if visible.keypoints
+                )
                 projected = tuple(p for p in clipped if p.keypoints)
-            self.draw_projection(frame, source, projected, ref_t, score, box, mask)
-        elif self.box == "auto":
-            cv2.putText(
-                frame,
-                "Sem parede para projetar",
-                (12, 52),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
-                (255, 255, 255),
-                1,
-                cv2.LINE_AA,
-            )
-        return {
+        details = {
             "motion": motion or "",
             "reference_timestamp_ns": ref_t if ref_t is not None else "",
             "reference_skeletons_json": serialize(ref_poses)
@@ -168,12 +227,23 @@ class Fusion:
             else "",
         }
 
+        return Projection(
+            details["projection_source"],
+            projected,
+            box,
+            mask,
+            ref_t,
+            score,
+            details,
+            poses if projected else (),
+            match[1].shape[1] / match[1].shape[0] if match is not None else 1.0,
+        )
+
     @staticmethod
     def draw_projection(frame, source, projected, ref_t, score, box, mask):
-        h, w = frame.shape[:2]
-        x, y, right, bottom = box
-        start = round(x * (w - 1)), round(y * (h - 1))
-        end = round(right * (w - 1)), round(bottom * (h - 1))
+        w = frame.shape[1]
+        outline = wall_outline(frame, box)
+        start = tuple(map(int, outline[0]))
         if source == "camera2":
             color = (255, 225, 40)
             label = "CAM 2" if ref_t is not None else "CAM 2 | sem sincronia"
@@ -183,7 +253,7 @@ class Fusion:
             label += " | sem dados" if score is None else f" | {score:.0%}"
         if not projected:
             label += " | sem pose"
-        cv2.rectangle(frame, start, end, color, 1)
+        cv2.polylines(frame, [outline], True, color, 1, cv2.LINE_AA)
         if mask is None:
             draw_skeletons(frame, projected, color)
         else:
