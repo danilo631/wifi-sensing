@@ -15,9 +15,18 @@ Depois da [instalação](#desenvolvimento), abra a interface com
 `python examples/panel_demo.py` e assista a `runs/painel-demo.mp4`.
 A demonstração usa articulações e amplitudes sintéticas.
 
-![Demonstração sintética da sala 3D com três esqueletos e o gráfico de CSI](docs/painel.jpg)
+![Painel com câmera, sala 3D e dez segundos de CSI sintético](docs/monitor.jpg)
 
-O [guia do painel](docs/painel.md) explica as quatro vistas, a marcação
+Para acompanhar a câmera, as poses e as subportadoras ao mesmo tempo,
+selecione **Painel** ou pressione `5` na janela do OpenCV. A opção
+`--no-video` mantém a prévia e os dados da sessão sem gravar o MP4.
+Ao terminar, veja **Resumo da sessão** ou abra `session.json` na pasta de saída.
+
+```bash
+python -m wifisense --camera 0 --serial-port COM4 --view dashboard --pose-only --no-video
+```
+
+O [guia do painel](docs/painel.md) explica as cinco vistas, a marcação
 da parede na imagem, o giro da sala e o replay sincronizado. Para usar a
 webcam com contraste noturno, ou projetar a segunda câmera quando nenhuma
 pessoa estiver visível na principal, experimente os comandos abaixo.
@@ -211,9 +220,10 @@ Webcam), inicie o servidor e use o endereço mostrado pelo app:
 
 Para esse exemplo, conecte o celular, notebook e ESP32 à mesma rede Wi-Fi. Pressione `q`
 na janela de vídeo para encerrar. Para executar sem janela, adicione
-`--no-display`. O programa cria uma pasta em `runs/` com `annotated.mp4`,
-`observations.csv` e `csi.csv`; `synchronized.csv` aparece quando houver
-amostras CSI válidas.
+`--no-display`. O programa cria uma pasta em `runs/` com `observations.csv`
+e, ao concluir, `session.json`. O MP4 anotado é opcional. Com a serial,
+a sessão também inclui `csi.csv` e, se houver pacotes válidos,
+`synchronized.csv`.
 
 O vídeo usa timestamps monotônicos de chegada ao OpenCV; o relógio monotônico do
 ESP32 é convertido para o mesmo eixo usando o primeiro pacote serial como

@@ -58,6 +58,12 @@ de primeira ordem cuja frequência de corte aumenta com a velocidade.
 grava em ordem. O Tk publica uma configuração imutável para a captura
 e recebe a prévia mais recente por fila.
 
+`drawing.py` concentra o desenho de articulações e a transformação da sala.
+`dashboard.py` combina as duas vistas e mantém até 80 perfis normalizados
+do sinal. `metrics.py` acumula totais por sessão em memória constante.
+O modo sem vídeo mantém a gravação ordenada dos dados e dispensa o
+codificador de imagens.
+
 ## Desempenho
 
 O modo padrão executa as poses e a segmentação em paralelo. A opção de baixa

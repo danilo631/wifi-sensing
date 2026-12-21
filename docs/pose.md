@@ -52,8 +52,11 @@ python -m wifisense --camera 0 --reference-camera rtsp://192.168.1.21:554/live -
   os pontos da referência sem desenhar a projeção. Na CLI omita `--wall-box`.
 - Para reproduzir duas gravações de taxa constante iniciadas no mesmo instante,
   use `python -m wifisense --camera frente.mp4 --reference-camera lado.mp4 --wall-box auto`.
-  Não misture vídeo gravado com serial ao vivo ou outra fonte ao vivo. Sem CSV de replay, cada
-  vídeo começa em zero. O tempo é calculado a partir do índice e FPS nominal.
+  Não misture vídeo gravado com serial ao vivo ou outra fonte ao vivo.
+  Sem CSV de replay, o vídeo principal começa em zero. A opção
+  `--reference-offset-ms` soma um deslocamento ao tempo inicial do segundo
+  vídeo. Use um valor positivo se ele começou depois do principal, ou
+  negativo se começou antes. O tempo usa o índice e o FPS nominal.
 - A tolerância padrão é 100 ms, ajustável por `--sync-tolerance-ms`.
   As câmeras ao vivo usam o instante de chegada ao OpenCV. Diferenças de
   latência entre IP e USB podem prejudicar os rótulos. Quadros secundários

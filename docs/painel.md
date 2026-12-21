@@ -8,7 +8,7 @@ Na raiz do projeto, depois da [instalação](../README.md#desenvolvimento), exec
 python examples/panel_demo.py
 ```
 
-Abra `runs/painel-demo.mp4`. A demonstração de 14 segundos usa pontos e
+Abra `runs/painel-demo.mp4`. A demonstração de 19 segundos usa pontos e
 amplitudes **sintéticos**. Ela passa pelo mesmo desenho, associação de pontos,
 filtro, projeção e detector de movimento do painel. Não abre câmeras, baixa
 pesos ou mede a precisão da IA. Para repetir, passe outro destino, por exemplo
@@ -31,6 +31,7 @@ iniciar uma nova captura.
 | Câmera | `--view camera` · 2 | Cores originais, contornos, identificadores e sinal. Padrão da interface |
 | Noturna | `--view night` · 3 | Contraste local por CLAHE e tons de verde aplicados à exibição |
 | Sala 3D | `--view room` · 4 | Grade com giro e profundidade relativa da pose principal |
+| Painel | `--view dashboard` · 5 | Câmera, sala 3D e histórico temporal de CSI no mesmo quadro |
 
 O filtro noturno é digital. A inferência usa a imagem original. Para cenas
 muito escuras, use iluminação ou uma câmera com sensor apropriado. Na sala,
@@ -45,11 +46,39 @@ python -m wifisense --camera 0 --view night --pose-only
 python -m wifisense --camera 0 --view room --angle -30 --serial-port COM4 --rhythm --low-latency
 ```
 
+## Comparar pose e sinal no mesmo quadro
+
+![Painel com vídeo, sala e histórico de subportadoras sintéticas](monitor.jpg)
+
+Selecione **Painel** e ajuste **Giro da sala**. Os painéis superiores usam
+a mesma inferência de pose. A sala mantém a profundidade relativa da câmera
+principal e mostra as projeções no plano da imagem. O quadro gravado mantém
+a resolução da entrada mesmo ao trocar de vista.
+
+```bash
+python -m wifisense --camera 0 --reference-camera 1 --serial-port COM4 --wall-box auto --view dashboard --low-latency
+```
+
+O histórico inferior cobre os últimos dez segundos. A coluna da direita
+representa o intervalo atual. A cada 125 ms, fica o último perfil de CSI
+observado nesse intervalo durante a exibição. O tempo vem do pacote, de modo
+que uma leitura repetida em vários quadros não preenche lacunas. As faixas
+escuras indicam ausência de perfil válido na prévia. Elas podem ocorrer
+também com vídeo lento, no início ou após uma troca de vista.
+
+O painel normaliza a amplitude pela raiz da média dos quadrados de cada
+pacote, interpola o perfil em 48 linhas e limita a escala visual a duas
+vezes essa referência. Roxo indica amplitude relativa baixa e amarelo, alta.
+Uma mudança do canal ou do conjunto de subportadoras limpa o histórico.
+A posição vertical representa subportadoras, sem relação com localização
+física. À direita aparecem a diferença de tempo entre as câmeras, o estado
+do detector de movimento, o RSSI disponível e a idade do pacote em ms.
+
 ## Alternar entre a visão direta e a projeção
 
 1. Com o consentimento de todos, fixe a câmera principal de frente para
    a parede e a câmera 2 com visão da área de referência. Use duas fontes
-   ao vivo ou dois vídeos com início comum. A câmera 2 pode ser um celular
+   ao vivo ou dois vídeos com início conhecido. A câmera 2 pode ser um celular
    via MJPEG ou um stream RTSP compatível com seu OpenCV.
 2. Na aba **Projeção**, deixe **Normal** e clique em **Marcar parede na
    imagem**. O programa abre a principal, lê um quadro e libera a fonte.
@@ -118,13 +147,44 @@ em nanossegundos no mesmo relógio do CSV. Use o primeiro `timestamp_ns` de
 python -m wifisense --camera frente.mp4 --reference-camera sala.mp4 --wall-box auto --csi-csv dados/csi.csv --video-start-ns 2500000000 --view camera --rhythm --no-display
 ```
 
+Se os dois vídeos começaram em momentos diferentes, use **Início do vídeo 2
+em ms** na aba **Projeção**. Informe `350` quando a segunda gravação começou
+350 ms depois da primeira, ou `-350` se começou antes. Essa correção só se
+aplica a arquivos. A tolerância na aba **CSI** vale para as duas câmeras e
+para os pacotes de rádio. Ela determina a diferença máxima permitida
+depois da correção. O padrão é 100 ms.
+
+```bash
+python -m wifisense --camera frente.mp4 --reference-camera sala.mp4 --reference-offset-ms 350 --sync-tolerance-ms 75 --wall-box auto --view dashboard
+```
+
 O replay percorre o CSV em ordem com memória limitada. O painel e a rede de
 pose usam pacotes até o instante do quadro. Já `synchronized.csv` faz a
-junção pela amostra mais próxima, que pode ser posterior. A tolerância
-padrão é 100 ms. O CSV original permanece no local de origem. Evite usar
+junção pela amostra mais próxima, que pode ser posterior. O CSV original permanece no local de origem. Evite usar
 `annotated.mp4` como nova entrada de treino, pois contém gráficos e pode
 repetir quadros. Mantenha replays da mesma captura fora da divisão entre
 treino e validação.
+
+## Resumo e gravação sem vídeo
+
+Marque **Salvar dados sem gravar vídeo** em **Fontes** ou use `--no-video`.
+A prévia funciona normalmente, sem abrir o codificador de MP4. A opção
+`--no-display` desativa a janela. Com ambas, o processamento salva somente
+os dados. Os CSVs ainda podem conter pontos corporais e sinais identificáveis.
+Restrinja o acesso à pasta de saída.
+
+Ao concluir a captura, abra **Resumo da sessão**. O arquivo `session.json`
+guarda a duração entre o primeiro e o último quadro, FPS efetivo, latência
+média ao vivo, contagem de quadros com pose ou projeção, perdas, reconexões
+e cobertura de sincronização. Ele não inclui URLs, credenciais ou imagens.
+As métricas de latência incluem o aquecimento. Para excluir os primeiros
+quadros, use a [comparação de sessões](latency.md).
+
+`reference.matched` e `csi.matched` contam os pareamentos disponíveis
+durante a captura, mesmo quando não há pose. `csi.synchronized_rows` conta a
+junção final usando todo o CSV. Essa contagem pode ser maior se um pacote
+chegou depois do processamento do quadro. A cobertura mede sincronização,
+sem avaliar a precisão dos esqueletos.
 
 ## Conferir as saídas
 
@@ -137,6 +197,8 @@ as colunas anteriores continuam disponíveis. Os pontos visuais incluem
 | `view`, `view_angle` | Vista e ângulo da sala no quadro |
 | `tracks_json` | Fonte, número, postura e visibilidade de cada pose exibida, na ordem da detecção por fonte |
 | `projection_visible` | 1 quando a regra de exibição liberou uma pose projetada. As coordenadas brutas ficam em `projected_skeletons_json` mesmo quando ocultas |
+| `reference_delta_ms` | Tempo corrigido da câmera 2 menos o da principal. Vazio quando não há par |
+| `capture_csi_delta_ms` | Diferença absoluta da amostra mais próxima disponível durante a captura |
 | `csi_source` | `serial`, `csv` ou vazio |
 | `rhythm_state`, `rhythm_cpm` | Estado e ciclos por minuto quando disponíveis |
 | `reconnections` | Soma acumulada das reconexões bem-sucedidas das câmeras |
