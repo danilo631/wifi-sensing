@@ -8,6 +8,25 @@ variações do sinal Wi-Fi, com foco em modelos pequenos de rede neural.
 > depende dos sensores, do ambiente e dos dados disponíveis. A câmera neste
 > protótipo fornece segmentação visual; ela não transforma RSSI em CSI.
 
+## Testar o painel
+
+Depois da [instalação](#desenvolvimento), abra a interface com
+`wifisense-gui`. Para experimentar sem sensores nem pesos de IA, execute
+`python examples/panel_demo.py` e assista a `runs/painel-demo.mp4`.
+A demonstração usa articulações e amplitudes sintéticas.
+
+![Demonstração sintética da sala 3D com três esqueletos e o gráfico de CSI](docs/painel.jpg)
+
+O [guia do painel](docs/painel.md) explica as quatro vistas, a marcação
+da parede na imagem, o giro da sala e o replay sincronizado. Para usar a
+webcam com contraste noturno, ou projetar a segunda câmera quando nenhuma
+pessoa estiver visível na principal, experimente os comandos abaixo.
+
+```bash
+python -m wifisense --camera 0 --view night --pose-only
+python -m wifisense --camera 0 --reference-camera 1 --view night --pose-only --on-occlusion --wall-box 0.58,0.14,0.94,0.22,0.94,0.88,0.58,0.97
+```
+
 ## Câmeras, CSI e projeção de esqueletos
 
 Combine o ESP32 com webcam USB, câmera de rede ou celular. A imagem mostra
@@ -140,7 +159,18 @@ O mapa representa subportadoras ao longo da captura e não indica posição fís
 
 Requer Python 3.10 ou superior. No Linux, confira se o Tk e as bibliotecas
 gráficas do MediaPipe estão instalados (em Debian, `python3-tk` e `libgles2`).
-No Windows/PowerShell:
+Em Linux ou macOS, com Tk disponível, use
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[dev]"
+python -m pytest
+wifisense-gui
+```
+
+Em Linux sem tela, use `xvfb-run -a python -m pytest` para incluir o teste
+da interface. No Windows/PowerShell, execute
 
 ```bash
 python -m venv .venv
@@ -152,12 +182,12 @@ python -m venv .venv
 .\.venv\Scripts\wifisense-gui.exe
 ```
 
-PyTorch, MediaPipe e os modelos ocupam espaço. Na primeira captura, os pesos do
+PyTorch, MediaPipe e os modelos ocupam espaço. Na primeira captura com segmentação, os pesos do
 SegFormer B0 são baixados pelo cache local do Hugging Face; o modelo MediaPipe
 Pose Lite é baixado para cache local e validado por SHA-256. A inferência roda
 no computador, sem enviar quadros a serviços externos. Em CPU, o SegFormer usa
-entrada 320×320 e duas threads para reduzir latência. O pose estima até três
-esqueletos 2D; a precisão com várias pessoas no quadro não é garantida.
+entrada 320×320 e duas threads para reduzir latência. O MediaPipe estima até três
+esqueletos por câmera com profundidade relativa por articulação. A precisão com várias pessoas no quadro não é garantida.
 
 ## Câmera USB, IP ou Android
 
@@ -167,10 +197,10 @@ Inicie a interface gráfica:
 .\.venv\Scripts\wifisense-gui.exe
 ```
 
-Ela mostra a segmentação visual da parede, pontos dos objetos, esqueletos de
-pessoas visíveis, contagem de quadros e CSI recebidos, e controla início/parada
-da captura. As observações incluem `skeletons_json` com coordenadas normalizadas.
-Essa visualização é semântica por quadro, não uma planta métrica nem SLAM.
+A interface abre na vista **Câmera**. Selecione **Clássica** para ver a
+segmentação da parede e os pontos dos objetos. Use **Noturna** para contraste
+digital e **Sala 3D** para girar as poses. Cada vista usa a mesma captura e
+preserva em `skeletons_json` os pontos anteriores à suavização da exibição.
 
 Para usar o celular, instale um app de câmera IP que exponha um stream MJPEG (por exemplo, IP
 Webcam), inicie o servidor e use o endereço mostrado pelo app:
@@ -189,7 +219,7 @@ O vídeo usa timestamps monotônicos de chegada ao OpenCV; o relógio monotônic
 ESP32 é convertido para o mesmo eixo usando o primeiro pacote serial como
 referência. Um buffer de quadro único descarta imagens atrasadas para manter a
 prévia ao vivo; a gravação preenche os intervalos entre quadros processados para
-preservar a duração real. O vídeo anotado inclui os pontos da segmentação
+preservar a duração real. Na vista clássica, o vídeo anotado inclui os pontos da segmentação
 (pessoas em vermelho), o esqueleto estimado pela câmera e o estado/delta da
 amostra CSI sincronizada. O
 pareamento usa o quadro e a amostra mais próximos dentro da tolerância
@@ -223,7 +253,7 @@ as features localmente. Consulte também a
 
 ## Treinar a rede local de CSI
 
-Na interface, escolha **Treinar cena** depois de gravar sessões variadas.
+Na aba **Treino**, escolha **Treinar cena** depois de gravar sessões variadas.
 A rede pequena aprende correlações entre CSI e rótulos pseudo-visuais de objeto
 e parede, usando magnitudes CSI, RSSI, canal e noise floor; não é uma detecção
 física garantida. A avaliação separa sessões e reporta accuracy e balanced
@@ -278,6 +308,19 @@ serviços de inferência; o primeiro uso baixa modelos dos fornecedores indicado
 Capturas, configurações locais do ESP-IDF e credenciais não devem ser publicadas.
 
 ## Referências técnicas
+
+As novas rotinas de associação, filtro, projeção e visualização usam código
+próprio. As referências orientaram as decisões de projeto. As métricas e os
+pesos de outros projetos não se aplicam automaticamente a este sistema.
+
+- [RuView](https://github.com/ruvnet/RuView) — separação dos sinais,
+  sobreposição de poses e visualização espacial.
+- [Norfair](https://github.com/tryolabs/norfair) — associação de detecções
+  a partir da distância entre pontos corporais.
+- [One Euro Filter](https://github.com/casiez/OneEuroFilter) — suavização
+  adaptativa pela velocidade do movimento.
+- [OpenCV](https://github.com/opencv/opencv/blob/4.x/doc/tutorials/features2d/homography/homography.markdown)
+  — transformação de perspectiva para quatro cantos.
 
 - [Espressif ESP-CSI](https://github.com/espressif/esp-csi) — exemplos oficiais
   de captura, análise e detecção experimental de presença/movimento (Apache-2.0).

@@ -17,6 +17,10 @@ janelas, a rede e a projeção são implementações deste projeto. Nenhum peso 
 pose Wi-Fi acompanha a instalação. Não extrapole métricas de outros projetos
 para seu ambiente.
 
+O [guia do painel](painel.md) mostra como marcar quatro cantos em perspectiva,
+alternar a projeção automaticamente e reproduzir vídeo e CSI juntos.
+Na interface, **Modo da sessão** e **Parede** ficam na aba **Projeção**.
+
 ## Ver a projeção com duas câmeras
 
 Após instalar o pacote, execute `wifisense-gui`. Use a câmera principal de frente
@@ -48,7 +52,7 @@ python -m wifisense --camera 0 --reference-camera rtsp://192.168.1.21:554/live -
   os pontos da referência sem desenhar a projeção. Na CLI omita `--wall-box`.
 - Para reproduzir duas gravações de taxa constante iniciadas no mesmo instante,
   use `python -m wifisense --camera frente.mp4 --reference-camera lado.mp4 --wall-box auto`.
-  Não misture vídeo gravado com serial ao vivo ou outra fonte ao vivo. Cada
+  Não misture vídeo gravado com serial ao vivo ou outra fonte ao vivo. Sem CSV de replay, cada
   vídeo começa em zero. O tempo é calculado a partir do índice e FPS nominal.
 - A tolerância padrão é 100 ms, ajustável por `--sync-tolerance-ms`.
   As câmeras ao vivo usam o instante de chegada ao OpenCV. Diferenças de
@@ -141,7 +145,8 @@ Em `runs/<sessão>/observations.csv`, os pontos originais ficam em
 `skeletons_json` e `reference_skeletons_json`. Campo de referência vazio
 significa ausência de quadro pareado. `[]` indica que não houve pose naquele
 quadro. `projection_source` registra a origem selecionada e
-`projected_skeletons_json` os pontos efetivamente projetados. O índice
+`projected_skeletons_json` os pontos calculados antes da regra de exibição.
+Consulte `projection_visible` para saber se o desenho foi liberado. O índice
 corresponde ao MediaPipe. O subconjunto Wi-Fi usa nariz, olhos, orelhas,
 ombros, cotovelos, punhos, quadris, joelhos e tornozelos.
 

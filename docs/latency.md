@@ -23,10 +23,16 @@ também uma webcam USB e mantenha iluminação, resolução e fontes iguais.
 | Rótulos de cena no CSV | Todos os quadros analisados | Só os quadros enviados ao SegFormer |
 
 O modo padrão é indicado para treinar o classificador de cenas e para uma
-câmera que se move. Gravações de entrada usam sempre esse modo para preservar
-a correspondência de cada quadro com seus rótulos.
+câmera que se move. Em gravações de entrada, a segmentação é feita a
+cada quadro quando habilitada.
 
-Em baixa latência, a tela informa a idade da camada de cena. A máscara de
+**Só pose** (`--pose-only`) dispensa o SegFormer em vídeos e ao vivo.
+Tem prioridade sobre `--low-latency` e exige área manual para projetar.
+Sem segmentação, `wall_fraction` fica em branco e `points_json` contém
+`[]`. Use esse modo para visualizar pose com menos processamento.
+Para treinar cena ou usar parede automática, mantenha a segmentação ligada.
+
+Em baixa latência, a vista clássica informa a idade da camada de cena. A máscara de
 parede e os pontos de objetos podem ter até 350 ms. Depois disso, ou se a
 resolução mudar, a camada desaparece até haver novo resultado. O programa
 não reutiliza o ponto vermelho de pessoa de uma segmentação passada. O
@@ -41,6 +47,17 @@ que originou o pedido. Nos demais, `wall_fraction` fica em branco e
 de pose continuam disponíveis independentemente da taxa de segmentação.
 A imagem anotada do MP4 reproduz a sobreposição que estava disponível na
 prévia, portanto a camada de objetos pode diferir dos rótulos exatos do CSV.
+
+## Se a câmera cair
+
+Uma leitura ao vivo que falha inicia até três tentativas de reabertura,
+com esperas de 0,2, 0,5 e 1 segundo. O backend FFmpeg recebe limites de
+3,5 s na abertura e 2,5 s na leitura de URLs. Drivers de webcam podem
+ter outros tempos. Ao aguardar a principal sem quadros por um segundo,
+a prévia deixa de exibir a última pose. Após reconexão, a gravação sinaliza
+a lacuna. O campo `reconnections` conta retornos bem-sucedidos. Se as
+tentativas se esgotarem, confira a fonte e inicie outra sessão. O fim de
+um arquivo encerra a leitura sem reconexão.
 
 ## Medir no seu equipamento
 
@@ -93,7 +110,7 @@ desativada por padrão. A inicialização dos modelos também consome parte
 do tempo do exemplo. Ao cancelar a tarefa, o programa solicita a parada,
 finaliza a gravação pendente e aguarda a liberação dos recursos. Uma leitura
 de dispositivo, um download ou uma operação de disco em andamento pode
-demorar para terminar. Os callbacks `on_frame` e `on_timing` são síncronos
+demorar para terminar. Os callbacks `on_frame`, `on_timing`, `on_stall` e `get_view` são síncronos
 na thread de captura. Mantenha-os curtos e use `loop.call_soon_threadsafe`
 para comunicar resultados ao loop de eventos.
 
